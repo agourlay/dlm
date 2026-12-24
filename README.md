@@ -114,7 +114,8 @@ the URL the redirects lead to.
 A link ending in a server-side script (`.php`, `.asp`, `.aspx`, `.jsp`, `.jspx`,
 `.cgi`, `.pl`, `.cfm`) names the page producing the download rather than the
 file, so it is treated like a link without an extension. When the server gives
-no name, the query is kept in it: `get.php?id=1` and `get.php?id=2` land in different files.
+no name, the query is kept in it: `get.php?id=1` and `get.php?id=2` land in
+different files.
 
 Links ending in the same file name therefore map to the same file on disk, even
 when they point at different content. Reached one after another, the first
@@ -132,11 +133,11 @@ on the next run depends on what the server reports:
 | larger | discarded, downloaded again from scratch |
 | any size, when the server serves no ranges or reports no size | discarded, downloaded again from scratch |
 
-Files are requested uncompressed and saved exactly as the server sends them.
-
 A resume only stands if the server answers `206 Partial Content`. One that
 advertises `Accept-Ranges` but replies `200` with the whole file has the `.part`
 replaced rather than appended to.
+
+Files are requested uncompressed and saved exactly as the server sends them.
 
 ## End of run report
 
@@ -148,7 +149,8 @@ Downloaded 4.20 GiB at an average speed of 5.94 MiB/s
 ```
 
 - `completed`: files downloaded during this run
-- `skipped`: files already present in the output directory
+- `skipped`: files already present in the output directory, and repeated links
+  whose first occurrence is still downloading
 - `failed`: links that could not be downloaded, retries included
 
 The volume and the speed describe the network traffic of the run: bytes already

@@ -1579,3 +1579,16 @@ async fn second_interrupt_forces_the_exit() {
         "{stderr}"
     );
 }
+
+/// Each attempt gets further than the last, but only because the file grows:
+/// that must not renew the retries, or they would never end.
+#[tokio::test]
+async fn growing_file_runs_out_of_retries() {
+    let server = TestServer::start().await;
+    let url = server.url("/growing/live.log");
+
+    let (r, _dir) = no_hang(run_dlm(&[&url, "--retry", "2"])).await;
+
+    assert_ne!(r.code, 0, "{r}");
+    assert_eq!(r.stdout.matches("Scheduling retry").count(), 2, "{r}");
+}

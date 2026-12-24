@@ -83,11 +83,17 @@ impl RetryBudget {
     /// `progressed` tells that the failed attempt got further than the ones
     /// before it. The schedule then starts over: a long download over a flaky
     /// connection may be cut any number of times as long as it moves forward.
+    /// Overshooting the announced size does not count: a file growing on the
+    /// server would get further each time and be retried forever.
     pub fn next_delay(&mut self, e: &DlmError, progressed: bool) -> Option<Duration> {
         if !is_retryable_error(e) {
             return None;
         }
-        if progressed {
+        let overshot = matches!(
+            e,
+            DlmError::IncompleteDownload { expected, actual } if actual > expected
+        );
+        if progressed && !overshot {
             self.schedule = retry_strategy(self.max_retries);
         }
         self.schedule.next()
@@ -207,6 +213,17 @@ mod retry_tests {
             Some(BASE_WAIT),
             "the wait goes back to its shortest as well"
         );
+    }
+
+    #[test]
+    fn overshooting_does_not_renew_the_budget() {
+        let overshot = DlmError::IncompleteDownload {
+            expected: 100,
+            actual: 200,
+        };
+        let mut budget = RetryBudget::new(1);
+        assert!(budget.next_delay(&overshot, true).is_some());
+        assert_eq!(budget.next_delay(&overshot, true), None);
     }
 
     #[test]

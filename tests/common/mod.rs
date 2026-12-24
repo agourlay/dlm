@@ -56,6 +56,8 @@ struct ServerState {
     /// Number of GETs served by `/ignore-range`, so a test can assert the
     /// body was fetched once rather than downloaded twice.
     ignore_range_gets: Arc<AtomicU32>,
+    /// Requests served by `/growing`, which sets the size of its file.
+    growing_requests: Arc<AtomicU32>,
     /// Origin URL the server is reachable at, e.g. "http://127.0.0.1:12345".
     /// Set once at startup; immutable thereafter, hence `Arc<str>` (no lock).
     origin: Arc<str>,
@@ -75,6 +77,7 @@ impl TestServer {
             last_echo_headers: Arc::new(Mutex::new(None)),
             echo_user_agents: Arc::new(Mutex::new(Vec::new())),
             ignore_range_gets: Arc::new(AtomicU32::new(0)),
+            growing_requests: Arc::new(AtomicU32::new(0)),
             origin: Arc::from(format!("http://{addr}")),
         };
 
@@ -105,6 +108,7 @@ impl TestServer {
             .route("/auth/{name}", get(basic_auth_required))
             .route("/echo-headers", get(echo_headers))
             .route("/flaky", get(flaky))
+            .route("/growing/{name}", any(growing))
             .route("/rate-limited", get(rate_limited))
             .route("/never-found", get(always_404))
             .route("/short/{name}", any(short_body_with_inflated_cl))
@@ -383,6 +387,17 @@ async fn ignore_range(
     );
     h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     resp
+}
+
+/// A live log: 100 bytes longer on every request, HEAD included, so a GET
+/// always returns more than the HEAD before it announced.
+async fn growing(method: Method, State(state): State<ServerState>, headers: HeaderMap) -> Response {
+    let requests = state.growing_requests.fetch_add(1, Ordering::SeqCst) + 1;
+    let size = (1000 + 100 * requests as usize).min(FILE_BODY.len());
+    if method == Method::HEAD {
+        return head_metadata(&FILE_BODY[..size]);
+    }
+    serve_with_range(&FILE_BODY[..size], &headers, true)
 }
 
 /// HEAD claims `Content-Length: FILE_BODY.len()`; GET serves only half. dlm
