@@ -1,4 +1,4 @@
-use crate::dlm_error::DlmError;
+use crate::dlm_error::{DlmError, root_cause};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use reqwest::header::{ACCEPT_ENCODING, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, RANGE};
@@ -74,7 +74,13 @@ fn make_client(config: &ClientConfig<'_>) -> Result<Client, DlmError> {
     let client_builder = client_builder.user_agent(config.user_agent.unwrap_or(DEFAULT_USER_AGENT));
 
     let client_builder = match config.proxy {
-        Some(p) => client_builder.proxy(Proxy::all(p)?),
+        Some(p) => {
+            // the value is left out, it may hold credentials
+            let proxy = Proxy::all(p).map_err(|e| DlmError::CliArgumentError {
+                message: format!("invalid --proxy URL - {}", root_cause(&e)),
+            })?;
+            client_builder.proxy(proxy)
+        }
         None => client_builder,
     };
 

@@ -79,8 +79,6 @@ async fn main_result() -> Result<(), DlmError> {
     let pbm = ProgressBarManager::init(max_concurrent_downloads, nb_of_lines).await;
     let pbm = &pbm;
 
-    let stream = build_url_stream(input, pbm, max_concurrent_downloads, nb_of_lines).await?;
-
     let token = &token;
     // a random agent is drawn here, once for the whole run
     let user_agent = args.user_agent().map(UserAgent::into_header_value);
@@ -95,6 +93,8 @@ async fn main_result() -> Result<(), DlmError> {
     };
     let ctx = DownloadContext::new(&client_config, &args.output_dir, pbm, stats)?;
     let ctx = &ctx;
+
+    let stream = build_url_stream(input, pbm, max_concurrent_downloads, nb_of_lines).await?;
 
     stream
         .take_until(token.cancelled())

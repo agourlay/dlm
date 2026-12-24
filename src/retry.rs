@@ -116,9 +116,10 @@ where
 const fn is_retryable_error(e: &DlmError) -> bool {
     matches!(
         e,
-        DlmError::ConnectError
+        DlmError::ConnectError { .. }
             | DlmError::ConnectionTimeout
-            | DlmError::ResponseBodyError
+            | DlmError::ResponseTimeout
+            | DlmError::ResponseBodyError { .. }
             | DlmError::DeadLineElapsedTimeout
             | DlmError::IncompleteDownload { .. }
             | DlmError::ResponseStatusNotSuccess {
@@ -182,19 +183,27 @@ mod retry_tests {
     #[test]
     fn budget_runs_out_without_progress() {
         let mut budget = RetryBudget::new(2);
-        assert!(budget.next_delay(&DlmError::ConnectError, false).is_some());
-        assert!(budget.next_delay(&DlmError::ConnectError, false).is_some());
-        assert_eq!(budget.next_delay(&DlmError::ConnectError, false), None);
+        assert!(
+            budget
+                .next_delay(&DlmError::ConnectionTimeout, false)
+                .is_some()
+        );
+        assert!(
+            budget
+                .next_delay(&DlmError::ConnectionTimeout, false)
+                .is_some()
+        );
+        assert_eq!(budget.next_delay(&DlmError::ConnectionTimeout, false), None);
     }
 
     #[test]
     fn budget_starts_over_on_progress() {
         let mut budget = RetryBudget::new(5);
         for _ in 0..5 {
-            budget.next_delay(&DlmError::ConnectError, false);
+            budget.next_delay(&DlmError::ConnectionTimeout, false);
         }
         assert_eq!(
-            budget.next_delay(&DlmError::ConnectError, true),
+            budget.next_delay(&DlmError::ConnectionTimeout, true),
             Some(BASE_WAIT),
             "the wait goes back to its shortest as well"
         );
@@ -203,10 +212,15 @@ mod retry_tests {
     #[test]
     fn no_retry_when_disabled_or_pointless() {
         let mut none = RetryBudget::new(0);
-        assert_eq!(none.next_delay(&DlmError::ConnectError, true), None);
+        assert_eq!(none.next_delay(&DlmError::ConnectionTimeout, true), None);
 
         let not_found = DlmError::ResponseStatusNotSuccess { status_code: 404 };
         assert_eq!(RetryBudget::new(5).next_delay(&not_found, true), None);
+
+        let untrusted = DlmError::UntrustedCertificate {
+            cause: "UnknownIssuer".to_string(),
+        };
+        assert_eq!(RetryBudget::new(5).next_delay(&untrusted, true), None);
     }
 
     /// Run an action failing `failures` times with `delays` retries allowed.

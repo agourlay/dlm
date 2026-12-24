@@ -6,13 +6,17 @@ use tokio::time::error::Elapsed;
 pub enum DlmError {
     #[error("the input file is empty")]
     EmptyInputFile,
-    #[error("connection error")]
-    ConnectError,
-    #[error("connection timeout")]
+    #[error("connection error - {cause}")]
+    ConnectError { cause: String },
+    #[error("untrusted TLS certificate - {cause}, use --insecure to accept it anyway")]
+    UntrustedCertificate { cause: String },
+    #[error("timed out connecting to the server")]
     ConnectionTimeout,
-    #[error("response body error")]
-    ResponseBodyError,
-    #[error("deadline elapsed timeout")]
+    #[error("timed out waiting for the server to respond")]
+    ResponseTimeout,
+    #[error("response body error - {cause}")]
+    ResponseBodyError { cause: String },
+    #[error("timed out waiting for more data, the download stalled")]
     DeadLineElapsedTimeout,
     #[error("incomplete download - expected {expected} bytes, got {actual}")]
     IncompleteDownload { expected: u64, actual: u64 },
@@ -36,22 +40,47 @@ pub enum DlmError {
     FileNameInUse { name: String, url: String },
     #[error("can't finalize download because the file {} already exists", path.display())]
     DestinationExists { path: PathBuf },
-    #[error("HTTP client error - {e}")]
-    HttpClientError { e: reqwest::Error },
+    #[error("HTTP client error - {cause}")]
+    HttpClientError { cause: String },
 }
 
 impl From<reqwest::Error> for DlmError {
     fn from(e: reqwest::Error) -> Self {
+        let cause = root_cause(&e);
         if e.is_timeout() {
-            Self::ConnectionTimeout
-        } else if e.is_connect() {
-            Self::ConnectError
+            if e.is_connect() {
+                Self::ConnectionTimeout
+            } else {
+                Self::ResponseTimeout
+            }
+        } else if let Some(cause) = cause.strip_prefix(CERTIFICATE_ERROR_PREFIX) {
+            Self::UntrustedCertificate {
+                cause: cause.to_string(),
+            }
+        } else if e.is_connect() || e.is_request() {
+            // `is_request` covers a connection lost before the response
+            Self::ConnectError { cause }
         } else if e.is_body() || e.is_decode() {
-            Self::ResponseBodyError
+            Self::ResponseBodyError { cause }
         } else {
-            Self::HttpClientError { e }
+            Self::HttpClientError { cause }
         }
     }
+}
+
+/// How rustls words a rejected server certificate. The error itself is out of
+/// reach without depending on the very version of rustls that reqwest uses.
+const CERTIFICATE_ERROR_PREFIX: &str = "invalid peer certificate: ";
+
+/// The innermost error of the chain, which says what actually went wrong. The
+/// outer ones only name the layers it went through (`client error (Connect)`),
+/// and repeat the URL.
+pub fn root_cause(e: &dyn std::error::Error) -> String {
+    let mut cause = e;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    cause.to_string()
 }
 
 impl From<std::io::Error> for DlmError {
@@ -69,5 +98,20 @@ impl From<Elapsed> for DlmError {
 impl From<async_channel::RecvError> for DlmError {
     fn from(e: async_channel::RecvError) -> Self {
         Self::ChannelError { e }
+    }
+}
+
+#[cfg(test)]
+mod dlm_error_tests {
+    use super::*;
+
+    #[derive(Error, Debug)]
+    #[error("outer")]
+    struct Outer(#[source] std::io::Error);
+
+    #[test]
+    fn root_cause_is_the_innermost_error() {
+        assert_eq!(root_cause(&std::io::Error::other("alone")), "alone");
+        assert_eq!(root_cause(&Outer(std::io::Error::other("inner"))), "inner");
     }
 }

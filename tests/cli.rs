@@ -11,7 +11,7 @@
 
 mod common;
 
-use common::{FILE_BODY, OTHER_BODY, TestServer};
+use common::{FILE_BODY, OTHER_BODY, TestServer, start_dropping_server, start_self_signed_server};
 use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -963,7 +963,8 @@ async fn output_dir_must_exist() {
 
     assert_ne!(r.code, 0, "should exit non-zero on bad -o: {r}");
     assert!(
-        r.stderr.contains("outputDir") || r.stderr.to_lowercase().contains("does not exist"),
+        r.stderr
+            .contains(&format!("--output-dir '{}' does not exist", bad.display())),
         "stderr should mention the bad output dir: {r}"
     );
 }
@@ -983,7 +984,10 @@ async fn output_dir_is_a_file_errors() {
 
     assert_ne!(r.code, 0, "should exit non-zero when -o is a file: {r}");
     assert!(
-        r.stderr.contains("outputDir") || r.stderr.to_lowercase().contains("does not exist"),
+        r.stderr.contains(&format!(
+            "--output-dir '{}' is not a directory",
+            file_path.display()
+        )),
         "stderr should mention the bad output dir: {r}"
     );
 }
@@ -1140,8 +1144,9 @@ async fn server_disconnects_mid_body_does_not_hang() {
     let server = TestServer::start().await;
     let url = server.url("/cut-stream/data.bin");
 
-    let (_r, dir) = no_hang(run_dlm(&[&url, "--retry", "0"])).await;
+    let (r, dir) = no_hang(run_dlm(&[&url, "--retry", "0"])).await;
 
+    assert!(r.stdout.contains("response body error - "), "{r}");
     assert!(
         !dir.path().join("data.bin").exists(),
         "no final file should be produced when the connection is cut mid-body"
@@ -1159,8 +1164,13 @@ async fn server_silent_before_headers_does_not_hang() {
     let server = TestServer::start().await;
     let url = server.url("/stall/data.bin");
 
-    let (_r, dir) = no_hang(run_dlm(&[&url, "--retry", "0", "--read-timeout", "1"])).await;
+    let (r, dir) = no_hang(run_dlm(&[&url, "--retry", "0", "--read-timeout", "1"])).await;
 
+    assert!(
+        r.stdout
+            .contains("timed out waiting for the server to respond"),
+        "{r}"
+    );
     assert!(
         !dir.path().join("data.bin").exists(),
         "no file should be produced when the server never sends headers"
@@ -1293,6 +1303,7 @@ async fn read_timeout_zero_waits_out_a_stall_mid_body() {
     // otherwise the connection timeout keeps bounding stalls
     let (r, _dir) = impatient;
     assert_ne!(r.code, 0, "{r}");
+    assert!(r.stdout.contains("the download stalled"), "{r}");
 }
 
 /// Four attempts are needed, more than the two `--retry 1` allows without
@@ -1376,4 +1387,101 @@ async fn repeated_custom_headers_all_reach_the_server() {
     let headers = server.last_echo_headers();
     let tags: Vec<_> = headers.get_all("x-tag").iter().collect();
     assert_eq!(tags, ["a", "b"]);
+}
+
+/// Retrying cannot make a certificate valid, so the run fails at once - with
+/// the default 10 retries this would hit the `no_hang` limit - and says how to
+/// go on.
+#[tokio::test]
+async fn untrusted_certificate_fails_at_once_and_mentions_insecure() {
+    let url = format!("{}/a.bin", start_self_signed_server().await);
+
+    let (r, dir) = no_hang(run_dlm(&[&url])).await;
+
+    assert_ne!(r.code, 0, "{r}");
+    assert!(r.stdout.contains("untrusted TLS certificate - "), "{r}");
+    assert!(r.stdout.contains("use --insecure"), "{r}");
+    assert!(!r.stdout.contains("Scheduling retry"), "{r}");
+    assert!(!dir.path().join("a.bin").exists());
+}
+
+#[tokio::test]
+async fn insecure_accepts_an_untrusted_certificate() {
+    let url = format!("{}/a.bin", start_self_signed_server().await);
+
+    let (r, dir) = no_hang(run_dlm(&[&url, "--insecure"])).await;
+
+    assert_eq!(r.code, 0, "{r}");
+    assert_eq!(read(&dir.path().join("a.bin")), FILE_BODY);
+}
+
+#[tokio::test]
+async fn refused_connection_says_so() {
+    // bound then released, so nothing listens there
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let url = format!("http://127.0.0.1:{port}/a.bin");
+
+    let (r, _dir) = no_hang(run_dlm(&[&url, "--retry", "0"])).await;
+
+    assert_ne!(r.code, 0, "{r}");
+    assert!(
+        r.stdout.contains("connection error - ") && r.stdout.contains("refused"),
+        "{r}"
+    );
+}
+
+/// A connection lost before any answer is as transient as a refused one.
+#[tokio::test]
+async fn connection_dropped_before_the_response_is_retried() {
+    let url = format!("{}/a.bin", start_dropping_server(2).await);
+
+    let (r, dir) = no_hang(run_dlm(&[&url, "--retry", "3"])).await;
+
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.stdout.contains("after error connection error - "), "{r}");
+    assert_eq!(read(&dir.path().join("a.bin")), FILE_BODY);
+}
+
+#[tokio::test]
+async fn invalid_proxy_is_reported_without_its_credentials() {
+    let (r, _dir) = run_dlm(&[
+        "http://example.invalid/a.bin",
+        "--proxy",
+        "http://user:s3cret@:3128",
+    ])
+    .await;
+
+    assert_ne!(r.code, 0, "{r}");
+    assert!(r.stderr.contains("invalid --proxy URL - "), "{r}");
+    assert!(!r.stderr.contains("s3cret"), "{r}");
+    assert!(r.stdout.is_empty(), "nothing was started: {r}");
+}
+
+#[tokio::test]
+async fn unsupported_scheme_is_named() {
+    let (r, _dir) = run_dlm(&["ftp://example.invalid/a.bin"]).await;
+    assert_ne!(r.code, 0, "{r}");
+    assert!(r.stdout.contains("unsupported scheme 'ftp'"), "{r}");
+}
+
+#[tokio::test]
+async fn unusable_input_file_is_named() {
+    let tmp = TempDir::new().unwrap();
+    let missing = tmp.path().join("missing.txt");
+
+    let r = run_dlm_raw(&["-i", missing.to_str().unwrap()]).await;
+    assert_ne!(r.code, 0, "{r}");
+    let expected = format!("--input-file '{}' does not exist", missing.display());
+    assert!(r.stderr.contains(&expected), "{r}");
+
+    let r = run_dlm_raw(&["-i", tmp.path().to_str().unwrap()]).await;
+    assert_ne!(r.code, 0, "{r}");
+    let expected = format!(
+        "--input-file '{}' is not a regular file",
+        tmp.path().display()
+    );
+    assert!(r.stderr.contains(&expected), "{r}");
 }

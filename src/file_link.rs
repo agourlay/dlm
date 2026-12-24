@@ -129,10 +129,20 @@ pub struct FileLink {
 impl FileLink {
     pub fn new(url: &str) -> Result<Self, DlmError> {
         let trimmed = url.trim();
-        let parsed = reqwest::Url::parse(trimmed).map_err(|e| DlmError::InvalidUrl {
+        let invalid = |reason: String| DlmError::InvalidUrl {
             url: trimmed.to_string(),
-            reason: e.to_string(),
-        })?;
+            reason,
+        };
+        if !trimmed.contains("://") {
+            return Err(invalid("it must start with http:// or https://".into()));
+        }
+        let parsed = reqwest::Url::parse(trimmed).map_err(|e| invalid(e.to_string()))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(invalid(format!(
+                "unsupported scheme '{}', it must be http or https",
+                parsed.scheme()
+            )));
+        }
         let name = FileName::from_url(&parsed).ok_or_else(|| DlmError::NoFileName {
             url: trimmed.to_string(),
         })?;
@@ -501,6 +511,22 @@ mod file_link_tests {
             FileLink::new("https://example.com/files/..."),
             Err(DlmError::NoFileName { .. })
         ));
+    }
+
+    #[test]
+    fn new_explains_what_is_wrong_with_the_url() {
+        for (url, expected) in [
+            ("example.com/a.zip", "must start with http://"),
+            ("localhost:8080/a.zip", "must start with http://"),
+            ("ftp://example.com/a.zip", "unsupported scheme 'ftp'"),
+            ("http://exa mple.com/a.zip", "invalid international domain"),
+        ] {
+            let message = FileLink::new(url).unwrap_err().to_string();
+            assert!(
+                message.contains(url) && message.contains(expected),
+                "{message}"
+            );
+        }
     }
 
     #[test]

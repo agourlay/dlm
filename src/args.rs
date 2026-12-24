@@ -2,7 +2,7 @@ use crate::dlm_error::DlmError::{self, CliArgumentError};
 use crate::user_agents::{UserAgent, print_user_agents};
 use clap::Parser;
 use std::convert::Infallible;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub enum Input {
     File(PathBuf),
@@ -104,9 +104,7 @@ impl Arguments {
         match (&self.url, &self.input_file) {
             (Some(url), None) => Ok(Input::Url(url.trim().to_string())),
             (None, Some(file)) if file.is_file() => Ok(Input::File(file.clone())),
-            (None, Some(_)) => Err(CliArgumentError {
-                message: "'inputFile' does not exist".to_string(),
-            }),
+            (None, Some(file)) => Err(unusable_path("--input-file", file, "regular file")),
             // clap already rejects having both
             (None, None) | (Some(_), Some(_)) => Err(CliArgumentError {
                 message: "provide either a URL or --input-file".to_string(),
@@ -124,6 +122,18 @@ impl Arguments {
     /// The `--user` credentials as `(user, password)`.
     pub fn basic_auth(&self) -> Result<Option<(String, String)>, DlmError> {
         self.user.as_deref().map(parse_basic_auth).transpose()
+    }
+}
+
+/// The error for a path given to `flag` that is not the `expected` kind.
+fn unusable_path(flag: &str, path: &Path, expected: &str) -> DlmError {
+    let problem = if path.exists() {
+        format!("is not a {expected}")
+    } else {
+        "does not exist".to_string()
+    };
+    CliArgumentError {
+        message: format!("{flag} '{}' {problem}", path.display()),
     }
 }
 
@@ -165,9 +175,7 @@ pub fn get_args() -> Result<Arguments, DlmError> {
     }
 
     if !args.output_dir.is_dir() {
-        return Err(CliArgumentError {
-            message: "'outputDir' does not exist".to_string(),
-        });
+        return Err(unusable_path("--output-dir", &args.output_dir, "directory"));
     }
     Ok(args)
 }

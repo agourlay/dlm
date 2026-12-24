@@ -42,6 +42,8 @@ base64 = "0.23.1"
 [dev-dependencies]
 axum = "0.8.9"
 tempfile = "3.27.0"
+# HTTPS server with a self-signed certificate, on reqwest's own TLS stack
+tokio-rustls = "0.26.6"
 
 [profile.release]
 lto = "fat"
