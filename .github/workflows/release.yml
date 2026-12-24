@@ -44,8 +44,9 @@ jobs:
     steps:
       - name: Checkout the repository
         uses: actions/checkout@v7
+      - name: Install stable
+        uses: dtolnay/rust-toolchain@stable
       - name: Publish
-        uses: actions-rs/cargo@v1
-        with:
-          command: publish
-          args: --token ${{ secrets.CARGO_TOKEN }}
+        run: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }}
