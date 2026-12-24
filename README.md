@@ -109,7 +109,7 @@ The name comes from the link itself whenever one carrying an extension can be
 derived from it - normally the last path segment - and in that case the file is
 skipped without contacting the server at all. Otherwise `dlm` sends a `HEAD`
 request first and takes the name from the `Content-Disposition` header, or from
-the URL the redirects lead to.
+the URL the redirects lead to. When neither names a file, the link itself does.
 
 A link ending in a server-side script (`.php`, `.asp`, `.aspx`, `.jsp`, `.jspx`,
 `.cgi`, `.pl`, `.cfm`) names the page producing the download rather than the

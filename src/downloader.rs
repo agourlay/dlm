@@ -346,9 +346,16 @@ impl<'a> DownloadContext<'a> {
 
         // Without a redirect this derives the placeholder again. A target
         // that names nothing (`https://example.com/`) is no reason to fail.
+        // One that only has a query to tell it apart (`/blob?signature=…`) is
+        // passed over: signed URLs differ on every request, so naming the file
+        // after them would leave a new `.part` behind each attempt and never
+        // resume any.
+        let has_query = metadata.final_url.query().is_some_and(|q| !q.is_empty());
         match FileName::from_url(&metadata.final_url) {
             Some(FileName::Known(filename)) => filename,
-            Some(FileName::Placeholder(filename)) if filename != placeholder => filename,
+            Some(FileName::Placeholder(filename)) if !has_query && filename != placeholder => {
+                filename
+            }
             _ => {
                 self.pb_manager
                     .warn_above_progress_bars(&format!("No extension found for {url}"));

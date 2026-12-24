@@ -1592,3 +1592,37 @@ async fn growing_file_runs_out_of_retries() {
     assert_ne!(r.code, 0, "{r}");
     assert_eq!(r.stdout.matches("Scheduling retry").count(), 2, "{r}");
 }
+
+/// Naming the file after the signed URL would change its name - and its
+/// `.part` - on every attempt, so nothing could be resumed.
+#[tokio::test]
+async fn redirect_to_signed_urls_resumes_under_the_original_name() {
+    let server = TestServer::start().await;
+    let url = server.url("/redirect-signed");
+
+    let (r, dir) = no_hang(run_dlm(&[&url, "--retry", "1"])).await;
+
+    assert_eq!(r.code, 0, "{r}");
+    assert_eq!(read(&dir.path().join("redirect-signed")), FILE_BODY);
+    let files = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(files, 1, "no .part should be left behind: {r}");
+    assert!(r.stdout.contains("Downloaded 64.00 KiB"), "{r}");
+}
+
+#[tokio::test]
+async fn redirect_to_a_name_without_extension_uses_it() {
+    let server = TestServer::start().await;
+    let (r, dir) = run_dlm(&[&server.url("/redirect-bare")]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert_eq!(read(&dir.path().join("README")), FILE_BODY);
+}
+
+/// `dlm "$UNSET"` must not pass for a successful run.
+#[tokio::test]
+async fn empty_url_is_an_error() {
+    for url in ["", "  ", "# comment"] {
+        let (r, _dir) = run_dlm(&[url]).await;
+        assert_eq!(r.code, 1, "{url:?}: {r}");
+        assert!(r.stderr.contains("is not a URL"), "{url:?}: {r}");
+    }
+}

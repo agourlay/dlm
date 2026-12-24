@@ -109,6 +109,15 @@ fn truncate_keeping_extension(name: &str) -> String {
     }
 }
 
+/// The link on a line of the input file, `None` for blank and comment lines.
+///
+/// Some Windows editors start a file with a byte order mark, which is not
+/// whitespace to `trim` and would end up in the first link.
+pub fn link_on_line(line: &str) -> Option<&str> {
+    let link = line.trim_start_matches('\u{feff}').trim();
+    (!link.is_empty() && !link.starts_with('#')).then_some(link)
+}
+
 /// The name derived from a URL, sanitized, and how far it can be trusted.
 #[derive(Debug, PartialEq, Eq)]
 pub enum FileName {
@@ -216,6 +225,27 @@ mod file_link_tests {
 
     fn placeholder(name: &str) -> FileName {
         FileName::Placeholder(name.to_string())
+    }
+
+    #[test]
+    fn blank_and_comment_lines_hold_no_link() {
+        for line in [
+            "",
+            "  \t",
+            "# comment",
+            "  # comment",
+            "\u{feff}",
+            "\u{feff}# x",
+        ] {
+            assert_eq!(link_on_line(line), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn links_are_trimmed_and_lose_a_byte_order_mark() {
+        for line in ["http://a/b", "  http://a/b \r", "\u{feff}http://a/b"] {
+            assert_eq!(link_on_line(line), Some("http://a/b"), "{line:?}");
+        }
     }
 
     #[test]

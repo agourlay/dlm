@@ -1,4 +1,5 @@
 use crate::dlm_error::DlmError::{self, CliArgumentError};
+use crate::file_link::link_on_line;
 use crate::user_agents::{UserAgent, print_user_agents};
 use clap::Parser;
 use std::convert::Infallible;
@@ -102,7 +103,13 @@ impl Arguments {
     /// Where the links come from: a URL or an existing input file.
     pub fn input(&self) -> Result<Input, DlmError> {
         match (&self.url, &self.input_file) {
-            (Some(url), None) => Ok(Input::Url(url.trim().to_string())),
+            // an empty one is most likely an unset variable in a script
+            (Some(url), None) => match link_on_line(url) {
+                Some(link) => Ok(Input::Url(link.to_string())),
+                None => Err(CliArgumentError {
+                    message: format!("'{url}' is not a URL"),
+                }),
+            },
             (None, Some(file)) if file.is_file() => Ok(Input::File(file.clone())),
             (None, Some(file)) => Err(unusable_path("--input-file", file, "regular file")),
             // clap already rejects having both

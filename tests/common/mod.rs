@@ -58,6 +58,8 @@ struct ServerState {
     ignore_range_gets: Arc<AtomicU32>,
     /// Requests served by `/growing`, which sets the size of its file.
     growing_requests: Arc<AtomicU32>,
+    /// Signatures handed out by `/redirect-signed`.
+    signatures: Arc<AtomicU32>,
     /// Origin URL the server is reachable at, e.g. "http://127.0.0.1:12345".
     /// Set once at startup; immutable thereafter, hence `Arc<str>` (no lock).
     origin: Arc<str>,
@@ -78,6 +80,7 @@ impl TestServer {
             echo_user_agents: Arc::new(Mutex::new(Vec::new())),
             ignore_range_gets: Arc::new(AtomicU32::new(0)),
             growing_requests: Arc::new(AtomicU32::new(0)),
+            signatures: Arc::new(AtomicU32::new(0)),
             origin: Arc::from(format!("http://{addr}")),
         };
 
@@ -101,6 +104,8 @@ impl TestServer {
             .route("/piecemeal/{name}", any(piecemeal))
             .route("/", get(serve_root))
             .route("/redirect-chain", get(redirect_chain))
+            .route("/redirect-signed", get(redirect_signed))
+            .route("/redirect-bare", get(redirect_bare))
             .route("/redirect-to-root", get(redirect_to_root))
             .route("/redirect-reject-head", any(redirect_reject_head))
             .route("/redirect-relative", get(redirect_relative))
@@ -267,6 +272,18 @@ async fn redirect_no_ext(State(state): State<ServerState>) -> Response {
 /// Two hops: 302 to /redirect-no-ext, which itself redirects to the file.
 async fn redirect_chain() -> Response {
     redirect("/redirect-no-ext")
+}
+
+/// 302 to a URL signed anew on every request, whose path names no file. The
+/// target cuts its connections, so the file only completes by resuming.
+async fn redirect_signed(State(state): State<ServerState>) -> Response {
+    let signature = state.signatures.fetch_add(1, Ordering::SeqCst);
+    redirect(&format!("/piecemeal/blob?signature={signature}"))
+}
+
+/// 302 to a file whose name has no extension.
+async fn redirect_bare() -> Response {
+    redirect("/file/README")
 }
 
 /// 302 to `/`, a target no file name can be derived from.
