@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 use thiserror::Error;
-use tokio::task::JoinError;
 use tokio::time::error::Elapsed;
 
 #[derive(Error, Debug)]
@@ -21,14 +20,10 @@ pub enum DlmError {
     ResponseStatusNotSuccess { status_code: u16 },
     #[error("standard I/O error - {e}")]
     StdIoError { e: std::io::Error },
-    #[error("task error - {e}")]
-    TaskError { e: JoinError },
     #[error("channel error - {e}")]
     ChannelError { e: async_channel::RecvError },
     #[error("CLI argument error - {message}")]
     CliArgumentError { message: String },
-    #[error("CLI argument error ({e})")]
-    ClapError { e: clap::Error },
     #[error("Program interrupted")]
     ProgramInterrupted,
     #[error("{failed} of {processed} downloads failed")]
@@ -71,20 +66,8 @@ impl From<Elapsed> for DlmError {
     }
 }
 
-impl From<JoinError> for DlmError {
-    fn from(e: JoinError) -> Self {
-        Self::TaskError { e }
-    }
-}
-
 impl From<async_channel::RecvError> for DlmError {
     fn from(e: async_channel::RecvError) -> Self {
         Self::ChannelError { e }
-    }
-}
-
-impl From<clap::Error> for DlmError {
-    fn from(e: clap::Error) -> Self {
-        Self::ClapError { e }
     }
 }
