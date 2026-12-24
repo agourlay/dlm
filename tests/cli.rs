@@ -179,7 +179,7 @@ async fn chunked_server_without_accept_ranges_still_resumes() {
     assert_eq!(r.code, 0, "{r}");
     assert_eq!(read(&tmp.path().join("chunked.bin")), FILE_BODY);
     assert!(
-        r.stdout.contains("Downloaded 32.00KiB"),
+        r.stdout.contains("Downloaded 32.00 KiB"),
         "only the missing half should have been fetched: {r}"
     );
 }
@@ -818,7 +818,7 @@ async fn successful_run_reports_volume_and_speed() {
     // 64 KiB body, and the average speed is whatever the local server managed.
     assert!(
         r.stdout
-            .contains("Downloaded 64.00KiB at an average speed of"),
+            .contains("Downloaded 64.00 KiB at an average speed of"),
         "summary should report the transferred volume: {r}"
     );
 }
@@ -864,7 +864,7 @@ async fn resumed_download_counts_only_transferred_bytes() {
     assert_eq!(r.code, 0, "{r}");
     assert_eq!(read(&tmp.path().join("half.bin")), FILE_BODY);
     assert!(
-        r.stdout.contains("Downloaded 32.00KiB"),
+        r.stdout.contains("Downloaded 32.00 KiB"),
         "only the resumed half should be counted as downloaded: {r}"
     );
 }
@@ -1051,7 +1051,7 @@ async fn server_ignoring_range_restarts_instead_of_appending() {
     );
     // Only the single transfer is billed to the run, not two.
     assert!(
-        r.stdout.contains("Downloaded 64.00KiB"),
+        r.stdout.contains("Downloaded 64.00 KiB"),
         "the report should account for one transfer of the body: {r}"
     );
 }

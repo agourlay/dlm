@@ -111,10 +111,10 @@ skipped without contacting the server at all. Otherwise `dlm` sends a `HEAD`
 request first and takes the name from the `Content-Disposition` header, or from
 the target of a redirect.
 
-A link ending in a server-side script (`.php`, `.asp`, `.aspx`, `.jsp`, `.cgi`,
-`.pl`, `.cfm`) names the page producing the download rather than the file, so it
-is treated like a link without an extension. When the server gives no name, the
-query is kept in it: `get.php?id=1` and `get.php?id=2` land in different files.
+A link ending in a server-side script (`.php`, `.asp`, `.aspx`, `.jsp`, `.jspx`,
+`.cgi`, `.pl`, `.cfm`) names the page producing the download rather than the
+file, so it is treated like a link without an extension. When the server gives
+no name, the query is kept in it: `get.php?id=1` and `get.php?id=2` land in different files.
 
 Links ending in the same file name therefore map to the same file on disk, even
 when they point at different content. Reached one after another, the first
@@ -141,7 +141,7 @@ Every run ends with a breakdown of what actually happened:
 
 ```
 Finished in 12m 04s - 53 completed, 2 skipped, 1 failed
-Downloaded 4.20GiB at an average speed of 5.94MiB/s
+Downloaded 4.20 GiB at an average speed of 5.94 MiB/s
 ```
 
 - `completed`: files downloaded during this run
@@ -160,7 +160,7 @@ what it got through:
 
 ```
 Interrupted after 6s - 12 completed, 1 skipped, 0 failed
-Downloaded 3.00MiB at an average speed of 512.00KiB/s
+Downloaded 3.00 MiB at an average speed of 512.00 KiB/s
 ```
 
 The downloads still in flight count as neither completed nor failed: their

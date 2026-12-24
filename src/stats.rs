@@ -1,4 +1,5 @@
-use crate::utils::{pretty_bytes_size, pretty_duration};
+use crate::utils::pretty_duration;
+use indicatif::HumanBytes;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -110,7 +111,7 @@ impl RunStats {
         if bytes > 0 {
             lines.push(format!(
                 "Downloaded {} at an average speed of {}",
-                pretty_bytes_size(bytes),
+                HumanBytes(bytes),
                 Self::average_speed(bytes, elapsed),
             ));
         }
@@ -125,7 +126,7 @@ impl RunStats {
         if secs > 0.0 {
             // a rate in bytes/s is positive and stays far below u64::MAX
             let per_sec = (bytes as f64 / secs) as u64;
-            format!("{}/s", pretty_bytes_size(per_sec))
+            format!("{}/s", HumanBytes(per_sec))
         } else {
             // a run too short to measure would divide by zero
             "--".to_string()
@@ -182,7 +183,7 @@ mod run_stats_tests {
             lines[0]
         );
         assert!(
-            lines[1].starts_with("Downloaded 2.00KiB at an average speed of"),
+            lines[1].starts_with("Downloaded 2.00 KiB at an average speed of"),
             "unexpected summary: {}",
             lines[1]
         );
@@ -206,12 +207,12 @@ mod run_stats_tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(
             lines[1],
-            "Downloaded 6.00MiB at an average speed of 2.00MiB/s"
+            "Downloaded 6.00 MiB at an average speed of 2.00 MiB/s"
         );
     }
 
     /// A run where every link was skipped transferred nothing, so the volume
-    /// line is dropped rather than reporting "0B at --".
+    /// line is dropped rather than reporting "0 B at --".
     #[test]
     fn summary_omits_volume_line_when_nothing_was_transferred() {
         let lines = RunStats::format_summary(0, 1, 0, 0, Duration::from_secs(5), false);
@@ -226,7 +227,7 @@ mod run_stats_tests {
     #[test]
     fn summary_speed_is_unknown_for_a_zero_length_run() {
         let lines = RunStats::format_summary(1, 0, 0, 1024, Duration::ZERO, false);
-        assert_eq!(lines[1], "Downloaded 1.00KiB at an average speed of --");
+        assert_eq!(lines[1], "Downloaded 1.00 KiB at an average speed of --");
     }
 
     /// A run cut short by ctrl-c must not read like a clean ending, while
@@ -242,7 +243,7 @@ mod run_stats_tests {
         );
         assert_eq!(
             lines[1],
-            "Downloaded 3.00MiB at an average speed of 512.00KiB/s"
+            "Downloaded 3.00 MiB at an average speed of 512.00 KiB/s"
         );
     }
 }

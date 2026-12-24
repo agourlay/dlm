@@ -1,12 +1,11 @@
-use indicatif::ProgressBar;
+use indicatif::{HumanBytes, ProgressBar};
 use reqwest::Client;
 use reqwest::header::RANGE;
 use std::cmp::Ordering;
 use std::path::Path;
+use tokio::fs as tfs;
 use tokio::io::AsyncWriteExt;
 use tokio::time::{Duration, timeout};
-use tokio::{fs as tfs, select};
-use tokio_util::sync::CancellationToken;
 
 use crate::ProgressBarManager;
 use crate::client::{ClientConfig, make_client};
@@ -17,7 +16,6 @@ use crate::headers::{
     parse_metadata_from, supports_range_bytes,
 };
 use crate::stats::RunStats;
-use crate::utils::pretty_bytes_size;
 
 /// What became of one link, along with the message to log for it.
 pub enum DownloadOutcome {
@@ -41,7 +39,6 @@ pub struct DownloadContext<'a> {
     connection_timeout_secs: u32,
     read_timeout_secs: u32,
     output_dir: &'a Path,
-    token: &'a CancellationToken,
     pb_manager: &'a ProgressBarManager,
     stats: &'a RunStats,
 }
@@ -50,7 +47,6 @@ impl<'a> DownloadContext<'a> {
     pub fn new(
         client_config: &ClientConfig<'_>,
         output_dir: &'a Path,
-        token: &'a CancellationToken,
         pb_manager: &'a ProgressBarManager,
         stats: &'a RunStats,
     ) -> Result<Self, DlmError> {
@@ -60,7 +56,6 @@ impl<'a> DownloadContext<'a> {
             connection_timeout_secs: client_config.connection_timeout_secs,
             read_timeout_secs: client_config.read_timeout_secs,
             output_dir,
-            token,
             pb_manager,
             stats,
         })
@@ -150,6 +145,8 @@ impl<'a> DownloadContext<'a> {
             .await?)
     }
 
+    /// Download one link. Does not watch for ctrl-c itself: the caller races it
+    /// against the cancellation token and drops it on interruption.
     pub async fn download_link(
         &self,
         raw_link: &str,
@@ -166,11 +163,7 @@ impl<'a> DownloadContext<'a> {
             }
         }
 
-        // select between stop signal and download
-        select! {
-            () = self.token.cancelled() => Err(DlmError::ProgramInterrupted),
-            dl = self.download(file_link, pb_dl) => dl,
-        }
+        self.download(file_link, pb_dl).await
     }
 
     async fn download(
@@ -450,22 +443,13 @@ async fn compute_resume_action(
 
     // get existing file size
     let tmp_size = tfs::metadata(tmp_name).await?.len();
-    match (supports_range, content_length) {
+    // why the .part cannot be used, for the cases that start over
+    let restart_reason = match (supports_range, content_length) {
         (true, Some(cl)) => match tmp_size.cmp(&cl) {
             // already fully downloaded — finalize without re-fetching
             Ordering::Equal => {
                 prime_position(pb_dl, tmp_size);
-                Ok(ResumeAction::AlreadyComplete)
-            }
-            // stale/corrupt .part bigger than the resource — start over
-            Ordering::Greater => {
-                let log = format!(
-                    "Found part file {} with size {tmp_size} larger than the expected {cl} bytes, restarting the download from scratch",
-                    tmp_name.display()
-                );
-                pb_manager.warn_above_progress_bars(&log);
-                prime_position(pb_dl, 0);
-                Ok(ResumeAction::Fresh)
+                return Ok(ResumeAction::AlreadyComplete);
             }
             // genuine partial — resume from the current offset. An open-ended
             // `bytes=N-` range lets the server stream to EOF and dodges the
@@ -474,31 +458,24 @@ async fn compute_resume_action(
                 // set the progress bar to the current size; the elapsed/ETA
                 // clock is (re)started from the first byte in `download`.
                 prime_position(pb_dl, tmp_size);
-                Ok(ResumeAction::Resume(format!("bytes={tmp_size}-")))
+                return Ok(ResumeAction::Resume(format!("bytes={tmp_size}-")));
             }
+            // stale/corrupt .part bigger than the resource
+            Ordering::Greater => format!("it is larger than the expected {cl} bytes"),
         },
-        // range supported but unknown total — can't tell where the body ends,
-        // so the .part can't be safely resumed
-        (true, None) => {
-            let log = format!(
-                "Found part file {} with size {tmp_size} but it will be overridden because the server did not report a content length",
-                tmp_name.display()
-            );
-            pb_manager.warn_above_progress_bars(&log);
-            prime_position(pb_dl, 0);
-            Ok(ResumeAction::Fresh)
-        }
-        // server can't serve a partial body — restart from scratch
-        (false, _) => {
-            let log = format!(
-                "Found part file {} with size {tmp_size} but it will be overridden because the server does not support resuming the download (range bytes)",
-                tmp_name.display()
-            );
-            pb_manager.warn_above_progress_bars(&log);
-            prime_position(pb_dl, 0);
-            Ok(ResumeAction::Fresh)
-        }
-    }
+        // unknown total — can't tell where the body ends, so the .part can't
+        // be safely resumed
+        (true, None) => "the server did not report a content length".to_string(),
+        // server can't serve a partial body
+        (false, _) => "the server does not support resuming the download (range bytes)".to_string(),
+    };
+
+    pb_manager.warn_above_progress_bars(&format!(
+        "Found part file {} with size {tmp_size} but it will be overridden because {restart_reason}",
+        tmp_name.display()
+    ));
+    prime_position(pb_dl, 0);
+    Ok(ResumeAction::Fresh)
 }
 
 /// Build the "already completed, skipping" message for a destination file
@@ -510,7 +487,7 @@ async fn already_completed_message(
     let final_file_size = tfs::metadata(final_file_path).await?.len();
     Ok(DownloadOutcome::Skipped(format!(
         "Skipping {filename} because the file is already completed [{}]",
-        pretty_bytes_size(final_file_size)
+        HumanBytes(final_file_size)
     )))
 }
 
@@ -536,7 +513,7 @@ async fn finalize_download(
     Ok(DownloadOutcome::Completed(format!(
         "Completed {} [{}]",
         filename,
-        pretty_bytes_size(final_file_size)
+        HumanBytes(final_file_size)
     )))
 }
 

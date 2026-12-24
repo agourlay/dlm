@@ -254,45 +254,25 @@ async fn redirect_relative() -> Response {
 
 /// Returns the body with `Content-Disposition: attachment; filename="<name>"`.
 async fn content_disposition(Path(name): Path<String>, headers: HeaderMap) -> Response {
-    let mut resp = serve_with_range(FILE_BODY, &headers, true);
-    resp.headers_mut().insert(
-        CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")).unwrap(),
-    );
-    resp
+    serve_with_disposition(&headers, &format!("attachment; filename=\"{name}\""))
 }
 
 /// The URL carries no extension, so dlm must take the name from the header,
 /// whose quoted value holds a `;`.
 async fn content_disposition_semicolon(headers: HeaderMap) -> Response {
-    let mut resp = serve_with_range(FILE_BODY, &headers, true);
-    resp.headers_mut().insert(
-        CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename=\"a;b.bin\"; size=65536"),
-    );
-    resp
+    serve_with_disposition(&headers, "attachment; filename=\"a;b.bin\"; size=65536")
 }
 
 /// Content-Disposition naming a file without an extension.
 async fn content_disposition_bare(headers: HeaderMap) -> Response {
-    let mut resp = serve_with_range(FILE_BODY, &headers, true);
-    resp.headers_mut().insert(
-        CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename=\"README\""),
-    );
-    resp
+    serve_with_disposition(&headers, "attachment; filename=\"README\"")
 }
 
 /// A script page serving a different file per `id`, named by
 /// Content-Disposition: `/get.php?id=7` is `file-7.bin`.
 async fn script_page(Query(q): Query<HashMap<String, String>>, headers: HeaderMap) -> Response {
     let id = q.get("id").cloned().unwrap_or_default();
-    let mut resp = serve_with_range(FILE_BODY, &headers, true);
-    resp.headers_mut().insert(
-        CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!("attachment; filename=\"file-{id}.bin\"")).unwrap(),
-    );
-    resp
+    serve_with_disposition(&headers, &format!("attachment; filename=\"file-{id}.bin\""))
 }
 
 /// Requires Basic auth `alice:s3cret`. 401 otherwise.
@@ -369,12 +349,7 @@ async fn short_body_with_inflated_cl(method: Method, _path: Path<String>) -> Res
 /// Returns the body with an RFC 6266 `filename*=UTF-8''…` parameter that
 /// percent-encodes a space. dlm must decode it to `my file.txt`.
 async fn content_disposition_star(headers: HeaderMap) -> Response {
-    let mut resp = serve_with_range(FILE_BODY, &headers, true);
-    resp.headers_mut().insert(
-        CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename*=UTF-8''my%20file.txt"),
-    );
-    resp
+    serve_with_disposition(&headers, "attachment; filename*=UTF-8''my%20file.txt")
 }
 
 /// Succeeds only when the request URL carried `?token=abc123` — proves dlm
@@ -499,6 +474,16 @@ fn serve_with_range(body: &'static [u8], headers: &HeaderMap, support_range: boo
     if support_range {
         h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     }
+    resp
+}
+
+/// Serve `FILE_BODY` with range support, plus the given `Content-Disposition`.
+fn serve_with_disposition(headers: &HeaderMap, disposition: &str) -> Response {
+    let mut resp = serve_with_range(FILE_BODY, headers, true);
+    resp.headers_mut().insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_str(disposition).unwrap(),
+    );
     resp
 }
 

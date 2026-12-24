@@ -101,7 +101,7 @@ async fn main_result() -> Result<(), DlmError> {
         basic_auth: basic_auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
         headers: &headers,
     };
-    let ctx = DownloadContext::new(&client_config, output_dir.as_path(), token, pbm, stats)?;
+    let ctx = DownloadContext::new(&client_config, output_dir.as_path(), pbm, stats)?;
     let ctx = &ctx;
 
     process_downloads(

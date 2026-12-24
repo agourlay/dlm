@@ -1,25 +1,7 @@
 use std::time::Duration;
 
-const KILOBYTE: f64 = 1024.0;
-const MEGABYTE: f64 = KILOBYTE * KILOBYTE;
-const GIGABYTE: f64 = KILOBYTE * MEGABYTE;
-
 const SECS_PER_MINUTE: u64 = 60;
 const SECS_PER_HOUR: u64 = 60 * SECS_PER_MINUTE;
-
-pub fn pretty_bytes_size(len: u64) -> String {
-    let float_len = len as f64;
-    let (unit, value) = if float_len >= GIGABYTE {
-        ("GiB", float_len / GIGABYTE)
-    } else if float_len >= MEGABYTE {
-        ("MiB", float_len / MEGABYTE)
-    } else if float_len >= KILOBYTE {
-        ("KiB", float_len / KILOBYTE)
-    } else {
-        ("B", float_len)
-    };
-    format!("{value:.2}{unit}")
-}
 
 /// Human readable duration for the end-of-run report, e.g. `45s`, `3m 12s`,
 /// `1h 02m 03s`. Sub-second runs render as `0s`.
@@ -39,26 +21,8 @@ pub fn pretty_duration(duration: Duration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{pretty_bytes_size, pretty_duration};
+    use super::pretty_duration;
     use std::time::Duration;
-
-    #[test]
-    fn pretty_size_gb() {
-        let size: u64 = 1_200_000_000;
-        assert_eq!(pretty_bytes_size(size), "1.12GiB");
-    }
-
-    #[test]
-    fn pretty_size_mb() {
-        let size: u64 = 1_200_000;
-        assert_eq!(pretty_bytes_size(size), "1.14MiB");
-    }
-
-    #[test]
-    fn pretty_size_kb() {
-        let size: u64 = 1_200;
-        assert_eq!(pretty_bytes_size(size), "1.17KiB");
-    }
 
     #[test]
     fn pretty_duration_seconds_only() {
