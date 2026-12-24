@@ -38,6 +38,9 @@ const fn compute_file_body() -> [u8; 64 * 1024] {
     bytes
 }
 
+/// Same size as [`FILE_BODY`], different content.
+pub const OTHER_BODY: &[u8] = &[0x42; 64 * 1024];
+
 #[derive(Clone)]
 struct ServerState {
     /// Remaining 503 responses to send from `/flaky` before it succeeds.
@@ -87,6 +90,11 @@ impl TestServer {
             .route("/zero-cl/{name}", any(zero_content_length_head))
             .route("/redirect/{name}", get(redirect_to_file))
             .route("/redirect-no-ext", get(redirect_no_ext))
+            .route("/slow/{dir}/{name}", get(slow_body))
+            .route("/gzip-encoded/{name}", get(gzip_encoded))
+            .route("/disposition-raw-utf8", get(content_disposition_raw_utf8))
+            .route("/mid-stall/{name}", any(stall_mid_body))
+            .route("/piecemeal/{name}", any(piecemeal))
             .route("/", get(serve_root))
             .route("/redirect-chain", get(redirect_chain))
             .route("/redirect-to-root", get(redirect_to_root))
@@ -445,7 +453,96 @@ async fn slow_first_byte(method: Method, _path: Path<String>) -> Response {
     resp
 }
 
+/// Takes about half a second to send its body, so that several downloads
+/// overlap. `/slow/other/…` serves [`OTHER_BODY`], anything else `FILE_BODY`.
+async fn slow_body(method: Method, Path((dir, _name)): Path<(String, String)>) -> Response {
+    let body = if dir == "other" {
+        OTHER_BODY
+    } else {
+        FILE_BODY
+    };
+    let mut resp = head_metadata(body);
+    if method != Method::HEAD {
+        *resp.body_mut() = paced_body(body, 16, 30);
+    }
+    resp
+}
+
+/// A stored file labelled `Content-Encoding: gzip`, as servers do for `.gz`
+/// files. The sizes and ranges are those of the stored bytes.
+async fn gzip_encoded(headers: HeaderMap) -> Response {
+    let mut resp = serve_with_range(FILE_BODY, &headers, true);
+    resp.headers_mut()
+        .insert("content-encoding", HeaderValue::from_static("gzip"));
+    resp
+}
+
+/// Non-ASCII file name sent as is instead of through `filename*`.
+async fn content_disposition_raw_utf8(headers: HeaderMap) -> Response {
+    let mut resp = serve_with_range(FILE_BODY, &headers, true);
+    resp.headers_mut().insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_bytes("attachment; filename=\"r\u{e9}sum\u{e9}.pdf\"".as_bytes())
+            .unwrap(),
+    );
+    resp
+}
+
+/// Goes silent for 2s halfway through the body.
+async fn stall_mid_body(method: Method) -> Response {
+    let mut resp = head_metadata(FILE_BODY);
+    if method != Method::HEAD {
+        *resp.body_mut() = paced_body(FILE_BODY, 2, 2000);
+    }
+    resp
+}
+
+/// Serves ranges, but cuts every connection after 16 KiB.
+async fn piecemeal(method: Method, headers: HeaderMap) -> Response {
+    if method == Method::HEAD {
+        return head_metadata(FILE_BODY);
+    }
+    let start = headers
+        .get(RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|r| parse_byte_range(r, FILE_BODY.len()))
+        .map_or(0, |(start, _)| start);
+    let end = (start + 16 * 1024).min(FILE_BODY.len());
+    let is_last = end == FILE_BODY.len();
+    let stream = futures_util::stream::unfold(0, move |step| async move {
+        match step {
+            0 => Some((Ok(FILE_BODY[start..end].to_vec()), 1)),
+            1 if !is_last => {
+                // let the bytes reach the client before the cut
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                Some((Err(std::io::Error::other("simulated cut")), 2))
+            }
+            _ => None,
+        }
+    });
+    let mut resp = Response::new(Body::from_stream(stream));
+    if start > 0 {
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+    }
+    resp
+}
+
 // ---------- helpers ----------
+
+/// `body` in `pieces` equal parts, `pause_ms` apart.
+fn paced_body(body: &'static [u8], pieces: usize, pause_ms: u64) -> Body {
+    let size = body.len() / pieces;
+    Body::from_stream(futures_util::stream::unfold(0, move |i| async move {
+        if i == pieces {
+            return None;
+        }
+        if i > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(pause_ms)).await;
+        }
+        let piece = body[i * size..(i + 1) * size].to_vec();
+        Some((Ok::<Vec<u8>, std::io::Error>(piece), i + 1))
+    }))
+}
 
 fn redirect(location: &str) -> Response {
     let mut resp = Response::new(Body::empty());

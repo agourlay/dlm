@@ -11,7 +11,7 @@
 
 mod common;
 
-use common::{FILE_BODY, TestServer};
+use common::{FILE_BODY, OTHER_BODY, TestServer};
 use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -1195,4 +1195,185 @@ async fn slow_first_byte_is_tolerated() {
         "slow first byte should download successfully: {r}"
     );
     assert_eq!(read(&dir.path().join("data.bin")), FILE_BODY);
+}
+
+/// Two links with the same file name used to write to the same `.part` file,
+/// and the content of one could end up reported as the other.
+#[tokio::test]
+async fn concurrent_links_with_the_same_file_name_do_not_mix() {
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let input = tmp.path().join("links.txt");
+    let (a, b) = (
+        server.url("/slow/file/x.bin"),
+        server.url("/slow/other/x.bin"),
+    );
+    std::fs::write(&input, format!("{a}\n{b}\n")).unwrap();
+
+    let r = no_hang(run_dlm_in(&["-i", input.to_str().unwrap()], tmp.path())).await;
+
+    assert_ne!(r.code, 0, "{r}");
+    assert!(r.stdout.contains("1 completed, 0 skipped, 1 failed"), "{r}");
+    // whichever came first is the one on disk, whole
+    let (failed, holder, expected) = if r.stdout.contains(&format!("Error for {b}")) {
+        (&b, &a, FILE_BODY)
+    } else {
+        (&a, &b, OTHER_BODY)
+    };
+    assert!(
+        r.stdout.contains(&format!(
+            "Error for {failed}: the file x.bin is already being downloaded from {holder}"
+        )),
+        "{r}"
+    );
+    assert_eq!(read(&tmp.path().join("x.bin")), expected);
+}
+
+#[tokio::test]
+async fn duplicate_concurrent_links_download_once() {
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let input = tmp.path().join("links.txt");
+    let url = server.url("/slow/file/dup.bin");
+    std::fs::write(&input, format!("{url}\n{url}\n{url}\n")).unwrap();
+
+    let r = no_hang(run_dlm_in(
+        &["-i", input.to_str().unwrap(), "-m", "3"],
+        tmp.path(),
+    ))
+    .await;
+
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.stdout.contains("1 completed, 2 skipped, 0 failed"), "{r}");
+    assert!(r.stdout.contains("Downloaded 64.00 KiB"), "{r}");
+    assert_eq!(read(&tmp.path().join("dup.bin")), FILE_BODY);
+}
+
+/// The file is saved as stored, not decompressed on the way.
+#[tokio::test]
+async fn gzip_content_encoding_is_saved_as_is() {
+    let server = TestServer::start().await;
+    let url = server.url("/gzip-encoded/archive.tar.gz");
+
+    let (r, dir) = no_hang(run_dlm(&[&url, "--retry", "0"])).await;
+
+    assert_eq!(r.code, 0, "{r}");
+    assert_eq!(read(&dir.path().join("archive.tar.gz")), FILE_BODY);
+}
+
+#[tokio::test]
+async fn files_are_requested_uncompressed() {
+    let server = TestServer::start().await;
+    let (r, _dir) = run_dlm(&[&server.url("/echo-headers")]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert_eq!(server.last_echo_headers()["accept-encoding"], "identity");
+}
+
+#[tokio::test]
+async fn raw_utf8_disposition_names_the_file() {
+    let server = TestServer::start().await;
+    let (r, dir) = run_dlm(&[&server.url("/disposition-raw-utf8")]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert_eq!(read(&dir.path().join("r\u{e9}sum\u{e9}.pdf")), FILE_BODY);
+}
+
+#[tokio::test]
+async fn read_timeout_zero_waits_out_a_stall_mid_body() {
+    let server = TestServer::start().await;
+    let url = server.url("/mid-stall/a.bin");
+    let args = [&url, "--retry", "0", "--connection-timeout", "1"];
+
+    let patient_args = [&args[..], &["--read-timeout", "0"]].concat();
+    let (patient, impatient) = tokio::join!(run_dlm(&patient_args), run_dlm(&args),);
+
+    let (r, dir) = patient;
+    assert_eq!(r.code, 0, "{r}");
+    assert_eq!(read(&dir.path().join("a.bin")), FILE_BODY);
+
+    // otherwise the connection timeout keeps bounding stalls
+    let (r, _dir) = impatient;
+    assert_ne!(r.code, 0, "{r}");
+}
+
+/// Four attempts are needed, more than the two `--retry 1` allows without
+/// progress.
+#[tokio::test]
+async fn retries_start_over_when_the_download_progresses() {
+    let server = TestServer::start().await;
+    let url = server.url("/piecemeal/a.bin");
+
+    let (r, dir) = no_hang(run_dlm(&[&url, "--retry", "1"])).await;
+
+    assert_eq!(r.code, 0, "{r}");
+    assert_eq!(read(&dir.path().join("a.bin")), FILE_BODY);
+}
+
+/// A server cutting every attempt at the same point still exhausts them.
+#[tokio::test]
+async fn retries_run_out_when_attempts_get_no_further() {
+    let server = TestServer::start().await;
+    let url = server.url("/cut-stream/a.bin");
+    let (r, _dir) = no_hang(run_dlm(&[&url, "--retry", "2"])).await;
+    assert_ne!(r.code, 0, "{r}");
+}
+
+#[tokio::test]
+async fn byte_order_mark_does_not_break_the_first_link() {
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let input = tmp.path().join("links.txt");
+    std::fs::write(&input, format!("\u{feff}{}\n", server.url("/file/bom.bin"))).unwrap();
+
+    let r = run_dlm_in(&["-i", input.to_str().unwrap()], tmp.path()).await;
+
+    assert_eq!(r.code, 0, "{r}");
+    assert_eq!(read(&tmp.path().join("bom.bin")), FILE_BODY);
+}
+
+/// `dlm … | head -1` closes the pipe early; the download must carry on.
+#[tokio::test]
+async fn closed_stdout_does_not_abort_the_download() {
+    let server = TestServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dlm"))
+        .arg(server.url("/slow/file/piped.bin"))
+        .arg("-o")
+        .arg(tmp.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to spawn dlm");
+    drop(child.stdout.take());
+
+    let output = no_hang(child.wait_with_output()).await.unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(read(&tmp.path().join("piped.bin")), FILE_BODY);
+}
+
+#[tokio::test]
+async fn retries_are_only_announced_when_they_happen() {
+    let server = TestServer::start().await;
+    server.set_flaky_fails(100);
+    let url = server.url("/flaky");
+
+    for retries in [0, 1] {
+        let (r, _dir) = run_dlm(&[&url, "--retry", &retries.to_string()]).await;
+        assert_ne!(r.code, 0, "{r}");
+        assert_eq!(r.stdout.matches("Scheduling retry").count(), retries, "{r}");
+    }
+}
+
+#[tokio::test]
+async fn repeated_custom_headers_all_reach_the_server() {
+    let server = TestServer::start().await;
+    let url = server.url("/echo-headers");
+
+    let (r, _dir) = run_dlm(&[&url, "-H", "X-Tag: a", "-H", "X-Tag: b"]).await;
+
+    assert_eq!(r.code, 0, "{r}");
+    let headers = server.last_echo_headers();
+    let tags: Vec<_> = headers.get_all("x-tag").iter().collect();
+    assert_eq!(tags, ["a", "b"]);
 }

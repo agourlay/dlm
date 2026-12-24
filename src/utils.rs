@@ -1,7 +1,19 @@
+use std::io::Write;
 use std::time::Duration;
 
 const SECS_PER_MINUTE: u64 = 60;
 const SECS_PER_HOUR: u64 = 60 * SECS_PER_MINUTE;
+
+/// `println!` without the panic when stdout is closed, as `dlm … | head` does:
+/// losing the output is no reason to abort the downloads.
+pub fn print_stdout(line: &str) {
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+/// `eprintln!` without the panic when stderr is closed.
+pub fn print_stderr(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
 
 /// Human readable duration for the end-of-run report, e.g. `45s`, `3m 12s`,
 /// `1h 02m 03s`. Sub-second runs render as `0s`.

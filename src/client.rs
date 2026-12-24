@@ -1,8 +1,8 @@
 use crate::dlm_error::DlmError;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Client, Proxy};
+use reqwest::header::{ACCEPT_ENCODING, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, RANGE};
+use reqwest::{Client, Proxy, RequestBuilder};
 use std::time::Duration;
 
 /// Sent on every request when the user does not pass `--user-agent` or
@@ -21,7 +21,38 @@ pub struct ClientConfig<'a> {
     pub headers: &'a [(String, String)],
 }
 
-pub fn make_client(config: &ClientConfig<'_>) -> Result<Client, DlmError> {
+/// A `reqwest` client along with the headers to send on every request.
+///
+/// They are not given to `reqwest` as default headers because it sends only
+/// one value per name of those, which would drop repeated `-H` flags.
+pub struct HttpClient {
+    client: Client,
+    headers: HeaderMap,
+}
+
+impl HttpClient {
+    pub fn new(config: &ClientConfig<'_>) -> Result<Self, DlmError> {
+        Ok(Self {
+            headers: build_headers(config)?,
+            client: make_client(config)?,
+        })
+    }
+
+    pub fn head(&self, url: &str) -> RequestBuilder {
+        self.client.head(url).headers(self.headers.clone())
+    }
+
+    /// GET the whole resource, or the given range of it (`bytes=0-0`).
+    pub fn get(&self, url: &str, range: Option<HeaderValue>) -> RequestBuilder {
+        let mut headers = self.headers.clone();
+        if let Some(range) = range {
+            headers.insert(RANGE, range);
+        }
+        self.client.get(url).headers(headers)
+    }
+}
+
+fn make_client(config: &ClientConfig<'_>) -> Result<Client, DlmError> {
     let connect_timeout = Duration::from_secs(u64::from(config.connection_timeout_secs));
     let client_builder = Client::builder()
         .connect_timeout(connect_timeout)
@@ -47,20 +78,19 @@ pub fn make_client(config: &ClientConfig<'_>) -> Result<Client, DlmError> {
         None => client_builder,
     };
 
-    // basic-auth goes in first so a custom `-H 'Authorization: …'` can override it.
-    let default_headers = build_default_headers(config)?;
-    let client_builder = if default_headers.is_empty() {
-        client_builder
-    } else {
-        client_builder.default_headers(default_headers)
-    };
-
     // redirects are followed, up to reqwest's default of 10
     Ok(client_builder.build()?)
 }
 
-fn build_default_headers(config: &ClientConfig<'_>) -> Result<HeaderMap, DlmError> {
+/// The headers of every request. A custom `-H` replaces the built-in header of
+/// the same name, and can itself be repeated.
+fn build_headers(config: &ClientConfig<'_>) -> Result<HeaderMap, DlmError> {
     let mut headers = HeaderMap::new();
+
+    // The file must be saved as the server stores it, at the size it reports:
+    // a compressed transfer has neither the size nor the byte offsets of the
+    // file, which breaks both the completeness check and resuming.
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
 
     if let Some((user, pass)) = config.basic_auth {
         let encoded = BASE64.encode(format!("{user}:{pass}"));
@@ -72,6 +102,7 @@ fn build_default_headers(config: &ClientConfig<'_>) -> Result<HeaderMap, DlmErro
         headers.insert(AUTHORIZATION, value);
     }
 
+    let mut custom_headers = HeaderMap::new();
     for (name, value) in config.headers {
         let header_name = name
             .parse::<HeaderName>()
@@ -82,8 +113,60 @@ fn build_default_headers(config: &ClientConfig<'_>) -> Result<HeaderMap, DlmErro
             HeaderValue::from_str(value).map_err(|e| DlmError::CliArgumentError {
                 message: format!("invalid header value for '{name}': {e}"),
             })?;
-        headers.insert(header_name, header_value);
+        custom_headers.append(header_name, header_value);
     }
+    // `extend` replaces the names already there and keeps repeated new ones
+    headers.extend(custom_headers);
 
     Ok(headers)
+}
+
+#[cfg(test)]
+mod client_tests {
+    use super::*;
+
+    fn headers(basic_auth: Option<(&str, &str)>, custom: &[(&str, &str)]) -> HeaderMap {
+        let custom: Vec<_> = custom
+            .iter()
+            .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
+            .collect();
+        build_headers(&ClientConfig {
+            user_agent: None,
+            proxy: None,
+            connection_timeout_secs: 1,
+            read_timeout_secs: 1,
+            insecure: false,
+            basic_auth,
+            headers: &custom,
+        })
+        .unwrap()
+    }
+
+    fn values(headers: &HeaderMap, name: &str) -> Vec<String> {
+        headers
+            .get_all(name)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn repeated_custom_headers_are_all_kept() {
+        let h = headers(None, &[("X-Tag", "a"), ("x-tag", "b")]);
+        assert_eq!(values(&h, "x-tag"), ["a", "b"]);
+    }
+
+    #[test]
+    fn custom_headers_replace_the_built_in_ones() {
+        let h = headers(Some(("alice", "pw")), &[]);
+        assert_eq!(values(&h, "accept-encoding"), ["identity"]);
+        assert_eq!(values(&h, "authorization"), ["Basic YWxpY2U6cHc="]);
+
+        let h = headers(
+            Some(("alice", "pw")),
+            &[("Authorization", "Bearer t"), ("Accept-Encoding", "br")],
+        );
+        assert_eq!(values(&h, "accept-encoding"), ["br"]);
+        assert_eq!(values(&h, "authorization"), ["Bearer t"]);
+    }
 }

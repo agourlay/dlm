@@ -1,3 +1,4 @@
+use crate::utils::print_stdout;
 use rand::seq::IndexedRandom;
 
 const USER_AGENTS: [&str; 16] = [
@@ -46,7 +47,7 @@ pub fn random_user_agent() -> &'static str {
 /// pick a value to pass to `--user-agent`.
 pub fn print_user_agents() {
     for (i, ua) in USER_AGENTS.iter().enumerate() {
-        println!("{:>2}  {ua}", i + 1);
+        print_stdout(&format!("{:>2}  {ua}", i + 1));
     }
 }
 

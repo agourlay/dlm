@@ -31,10 +31,18 @@ fn supports_range_bytes(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("bytes"))
 }
 
-fn content_disposition_value(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(CONTENT_DISPOSITION)
-        .and_then(|v| v.to_str().ok())
+/// Many servers put the file name in `Content-Disposition` as raw UTF-8, or
+/// ISO-8859-1 for older ones, although HTTP asks for plain ASCII there.
+fn content_disposition_value(headers: &HeaderMap) -> Option<String> {
+    headers.get(CONTENT_DISPOSITION).map(|v| {
+        std::str::from_utf8(v.as_bytes())
+            .map_or_else(|_| decode_iso_8859_1(v.as_bytes()), str::to_string)
+    })
+}
+
+/// ISO-8859-1 bytes are the first 256 Unicode code points.
+fn decode_iso_8859_1(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| char::from(b)).collect()
 }
 
 /// What the response to a metadata request says about the resource.
@@ -76,7 +84,7 @@ impl ResourceMetadata {
             content_length,
             supports_range: partial || supports_range_bytes(headers),
             disposition_filename: content_disposition_value(headers)
-                .and_then(parse_filename_header),
+                .and_then(|v| parse_filename_header(&v)),
             final_url,
         }
     }
@@ -189,8 +197,7 @@ fn decode_ext_value(value: &str) -> Option<String> {
     let decoded = if charset.eq_ignore_ascii_case("utf-8") {
         String::from_utf8_lossy(&bytes).into_owned()
     } else if charset.eq_ignore_ascii_case("iso-8859-1") {
-        // ISO-8859-1 bytes are the first 256 Unicode code points
-        bytes.iter().map(|&b| char::from(b)).collect()
+        decode_iso_8859_1(&bytes)
     } else {
         return None;
     };
@@ -421,6 +428,31 @@ mod headers_tests {
             h.insert(name.clone(), HeaderValue::from_str(value).unwrap());
         }
         h
+    }
+
+    fn raw_disposition_name(value: &[u8]) -> Option<String> {
+        let mut h = HeaderMap::new();
+        h.insert(CONTENT_DISPOSITION, HeaderValue::from_bytes(value).unwrap());
+        metadata(StatusCode::OK, &h).disposition_filename
+    }
+
+    #[test]
+    fn disposition_in_raw_utf8_or_latin1_is_decoded() {
+        let expected = Some("r\u{e9}sum\u{e9}.pdf".to_owned());
+        let utf8 = "attachment; filename=\"r\u{e9}sum\u{e9}.pdf\"".as_bytes();
+        assert_eq!(raw_disposition_name(utf8), expected);
+        let latin1 = b"attachment; filename=\"r\xe9sum\xe9.pdf\"";
+        assert_eq!(raw_disposition_name(latin1), expected);
+    }
+
+    /// A raw `filename` must not take the well-formed `filename*` down with it.
+    #[test]
+    fn disposition_star_survives_a_raw_utf8_filename() {
+        let value = "attachment; filename=\"\u{e9}.pdf\"; filename*=UTF-8''star.pdf";
+        assert_eq!(
+            raw_disposition_name(value.as_bytes()),
+            Some("star.pdf".to_owned())
+        );
     }
 
     fn metadata(status: StatusCode, headers: &HeaderMap) -> ResourceMetadata {

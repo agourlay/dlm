@@ -52,11 +52,11 @@ Options:
       --proxy <proxy>
           HTTP proxy to use
   -r, --retry <retry>
-          Number of retries on network error [default: 10]
+          Number of retries on network error, counted anew when a download progresses [default: 10]
       --connection-timeout <connectionTimeoutSecs>
-          Connection timeout in seconds [default: 10]
+          Connection timeout in seconds, also applied to downloads that stall [default: 10]
       --read-timeout <readTimeoutSecs>
-          Read timeout in seconds (0 = wait indefinitely) [default: 60]
+          Read timeout in seconds (0 = wait indefinitely, even on stalled downloads) [default: 60]
   -k, --insecure
           Accept invalid TLS certificates
   -H, --header <header>
@@ -119,7 +119,8 @@ no name, the query is kept in it: `get.php?id=1` and `get.php?id=2` land in diff
 Links ending in the same file name therefore map to the same file on disk, even
 when they point at different content. Reached one after another, the first
 downloads and the rest are reported as already completed. Reached at the same
-time, they collide on the same `.part` file and all but one of them fail.
+time, only the first one downloads: the others fail, or are skipped when they
+are the very same link.
 
 An unfinished download sits next to it as `<name>.part`, and what happens to it
 on the next run depends on what the server reports:
@@ -130,6 +131,8 @@ on the next run depends on what the server reports:
 | smaller, and the server serves ranges | resumed from that offset |
 | larger | discarded, downloaded again from scratch |
 | any size, when the server serves no ranges or reports no size | discarded, downloaded again from scratch |
+
+Files are requested uncompressed and saved exactly as the server sends them.
 
 A resume only stands if the server answers `206 Partial Content`. One that
 advertises `Accept-Ranges` but replies `200` with the whole file has the `.part`

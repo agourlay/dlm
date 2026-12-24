@@ -1,4 +1,5 @@
 use crate::dlm_error::DlmError;
+use crate::utils::print_stdout;
 use async_channel::{Receiver, Sender};
 use console::style;
 use indicatif::{
@@ -236,7 +237,7 @@ impl ProgressBarManager {
     /// otherwise a redirected run would lose every log, failures included.
     fn print_line(&self, line: &str) {
         if self.mp.is_hidden() {
-            println!("{line}");
+            print_stdout(line);
         } else {
             let _ = self.mp.println(line);
         }

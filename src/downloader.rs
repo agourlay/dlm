@@ -1,16 +1,17 @@
 use indicatif::{HumanBytes, ProgressBar};
-use reqwest::header::RANGE;
-use reqwest::{Client, Response, StatusCode};
+use reqwest::header::HeaderValue;
+use reqwest::{Response, StatusCode};
 use std::cmp::Ordering;
 use std::path::Path;
 use tokio::fs as tfs;
 use tokio::io::AsyncWriteExt;
 use tokio::time::{Duration, timeout};
 
-use crate::client::{ClientConfig, make_client};
+use crate::client::{ClientConfig, HttpClient};
 use crate::dlm_error::DlmError;
 use crate::file_link::{FileLink, FileName, PART_SUFFIX};
 use crate::headers::ResourceMetadata;
+use crate::link_session::{InFlightNames, LinkSession};
 use crate::progress_bar_manager::ProgressBarManager;
 use crate::stats::RunStats;
 
@@ -31,7 +32,8 @@ impl DownloadOutcome {
 }
 
 pub struct DownloadContext<'a> {
-    client: Client,
+    client: HttpClient,
+    in_flight: InFlightNames,
     connection_timeout_secs: u32,
     read_timeout_secs: u32,
     output_dir: &'a Path,
@@ -47,7 +49,8 @@ impl<'a> DownloadContext<'a> {
         stats: &'a RunStats,
     ) -> Result<Self, DlmError> {
         Ok(Self {
-            client: make_client(client_config)?,
+            client: HttpClient::new(client_config)?,
+            in_flight: InFlightNames::default(),
             connection_timeout_secs: client_config.connection_timeout_secs,
             read_timeout_secs: client_config.read_timeout_secs,
             output_dir,
@@ -106,10 +109,14 @@ impl<'a> DownloadContext<'a> {
     async fn range_probe(&self, url: &str) -> Result<Response, DlmError> {
         Ok(self
             .client
-            .get(url)
-            .header(RANGE, "bytes=0-0")
+            .get(url, Some(HeaderValue::from_static("bytes=0-0")))
             .send()
             .await?)
+    }
+
+    /// The state of one link, to pass to each [`Self::download_link`] attempt.
+    pub fn new_session(&self) -> LinkSession<'_> {
+        LinkSession::new(&self.in_flight)
     }
 
     /// Download one link. Does not watch for ctrl-c itself: `process_line` races it
@@ -117,6 +124,7 @@ impl<'a> DownloadContext<'a> {
     pub async fn download_link(
         &self,
         raw_link: &str,
+        session: &LinkSession<'_>,
         pb_dl: &ProgressBar,
     ) -> Result<DownloadOutcome, DlmError> {
         let file_link = FileLink::new(raw_link)?;
@@ -129,12 +137,13 @@ impl<'a> DownloadContext<'a> {
             }
         }
 
-        self.download(file_link, pb_dl).await
+        self.download(file_link, session, pb_dl).await
     }
 
     async fn download(
         &self,
         file_link: FileLink,
+        session: &LinkSession<'_>,
         pb_dl: &ProgressBar,
     ) -> Result<DownloadOutcome, DlmError> {
         let FileLink { url, name } = file_link;
@@ -147,6 +156,21 @@ impl<'a> DownloadContext<'a> {
             }
         };
         let final_file_path = self.output_dir.join(&filename);
+
+        // Claimed before looking at the disk, so that a download completing
+        // in the meantime is seen as completed below.
+        if let Err(holder) = session.claim_name(&filename, &url) {
+            return if holder == url {
+                Ok(DownloadOutcome::Skipped(format!(
+                    "Skipping {filename} because the same link is already being downloaded"
+                )))
+            } else {
+                Err(DlmError::FileNameInUse {
+                    name: filename,
+                    url: holder,
+                })
+            };
+        }
 
         // skip completed download (needed for the case where filename was resolved via headers)
         if final_file_path.exists() {
@@ -187,7 +211,7 @@ impl<'a> DownloadContext<'a> {
         let (response, file) = self
             .start_transfer(&url, range, &tmp_name, &filename, pb_dl)
             .await?;
-        let final_file_size = self.stream_to_file(response, file, pb_dl).await?;
+        let final_file_size = self.stream_to_file(response, file, session, pb_dl).await?;
         self.check_complete(metadata.content_length, final_file_size, &filename)?;
         finalize_download(&tmp_name, &final_file_path, &filename, final_file_size).await
     }
@@ -197,17 +221,13 @@ impl<'a> DownloadContext<'a> {
     async fn start_transfer(
         &self,
         url: &str,
-        range: Option<String>,
+        range: Option<HeaderValue>,
         tmp_name: &Path,
         filename: &str,
         pb_dl: &ProgressBar,
     ) -> Result<(Response, tfs::File), DlmError> {
         let resuming = range.is_some();
-        let mut request = self.client.get(url);
-        if let Some(range) = range {
-            request = request.header(RANGE, range);
-        }
-        let response = ensure_success(request.send().await?)?;
+        let response = ensure_success(self.client.get(url, range).send().await?)?;
         let status = response.status();
 
         // no need for a BufWriter because the HTTP chunks are rather large
@@ -238,6 +258,7 @@ impl<'a> DownloadContext<'a> {
         &self,
         mut response: Response,
         mut file: tfs::File,
+        session: &LinkSession<'_>,
         pb_dl: &ProgressBar,
     ) -> Result<u64, DlmError> {
         // Two distinct timeouts guard the body stream:
@@ -247,12 +268,14 @@ impl<'a> DownloadContext<'a> {
         //   stall, so this uses the generous read timeout; `0` waits forever.
         // - `stall_timeout` bounds the gap between subsequent chunks once the
         //   body is flowing, catching a connection that goes silent mid-transfer.
-        let first_byte_timeout = match self.read_timeout_secs {
-            0 => None,
-            secs => Some(Duration::from_secs(u64::from(secs))),
-        };
-        let stall_timeout = Duration::from_secs(u64::from(self.connection_timeout_secs));
+        // A read timeout of `0` asks to wait however long it takes, so it
+        // turns both off.
+        let timeout_after =
+            |secs: u32| (self.read_timeout_secs > 0).then(|| Duration::from_secs(u64::from(secs)));
+        let first_byte_timeout = timeout_after(self.read_timeout_secs);
+        let stall_timeout = timeout_after(self.connection_timeout_secs);
 
+        let mut size_on_disk = file.metadata().await?.len();
         let mut next_timeout = first_byte_timeout;
         let mut first_chunk = true;
         loop {
@@ -270,11 +293,13 @@ impl<'a> DownloadContext<'a> {
                 // estimator (Reset::Elapsed).
                 pb_dl.reset_elapsed();
                 first_chunk = false;
-                next_timeout = Some(stall_timeout);
+                next_timeout = stall_timeout;
             }
             file.write_all(&chunk).await?;
             let chunk_len = chunk.len() as u64;
             pb_dl.inc(chunk_len);
+            size_on_disk += chunk_len;
+            session.record_size(size_on_disk);
             // counted as it arrives rather than from the final file size, so a
             // download that fails later still reports the traffic it caused
             self.stats.add_downloaded_bytes(chunk_len);
@@ -354,9 +379,14 @@ enum ResumeAction {
     /// given offset (e.g. `bytes=1024-`). The server has the last word: one
     /// that ignores the range and answers `200` with the whole body makes the
     /// download restart from scratch.
-    Resume(String),
+    Resume(HeaderValue),
     /// The `.part` already holds the complete body — finalize without a GET.
     AlreadyComplete,
+}
+
+/// `bytes=<offset>-`, everything from `offset` on.
+fn resume_range(offset: u64) -> HeaderValue {
+    HeaderValue::from_str(&format!("bytes={offset}-")).expect("digits are valid in a header")
 }
 
 /// Move the bar to `pos` without letting the jump look like a transfer.
@@ -413,7 +443,7 @@ async fn compute_resume_action(
                 // set the progress bar to the current size; the elapsed/ETA
                 // clock is (re)started from the first byte in `download`.
                 prime_position(pb_dl, tmp_size);
-                return Ok(ResumeAction::Resume(format!("bytes={tmp_size}-")));
+                return Ok(ResumeAction::Resume(resume_range(tmp_size)));
             }
             // stale/corrupt .part bigger than the resource
             Ordering::Greater => format!("it is larger than the expected {cl} bytes"),
@@ -580,7 +610,10 @@ mod compute_resume_action_tests {
             .await
             .unwrap();
 
-        assert_eq!(action, ResumeAction::Resume("bytes=40-".to_owned()));
+        assert_eq!(
+            action,
+            ResumeAction::Resume(HeaderValue::from_static("bytes=40-"))
+        );
         assert_eq!(pb.position(), 40);
     }
 

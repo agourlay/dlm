@@ -37,6 +37,8 @@ pub enum DlmError {
     InvalidUrl { url: String, reason: String },
     #[error("could not derive a file name from '{url}'")]
     NoFileName { url: String },
+    #[error("the file {name} is already being downloaded from {url}")]
+    FileNameInUse { name: String, url: String },
     #[error("can't finalize download because the file {} already exists", path.display())]
     DestinationExists { path: PathBuf },
     #[error("HTTP client error - {e}")]

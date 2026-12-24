@@ -1,5 +1,4 @@
 use crate::dlm_error::DlmError;
-use crate::progress_bar_manager::ProgressBarManager;
 use std::future::Future;
 use std::time::Duration;
 
@@ -19,13 +18,13 @@ const MAX_WAIT: Duration = Duration::from_secs(10 * 60);
 /// Builds a "polite" retry schedule: `BASE_WAIT` for the first
 /// `FIXED_RETRIES` retries, then `BASE_WAIT * 2^k` for each subsequent
 /// retry, capped at `MAX_WAIT`. Yields exactly `max_retries` durations —
-/// `with_retries` consumes one per retry, so the action is called at most
-/// `1 + max_retries` times.
+/// one is consumed per retry, so the action is called at most
+/// `1 + max_retries` times unless the schedule starts over.
 ///
 /// With the defaults (500ms / 3 fixed / 10-min cap) and `max_retries = 10`
 /// the schedule is:
 /// 500ms, 500ms, 500ms, 1s, 2s, 4s, 8s, 16s, 32s, 64s.
-pub fn retry_strategy(max_retries: u32) -> impl Iterator<Item = Duration> {
+fn retry_strategy(max_retries: u32) -> FixedThenExponential {
     FixedThenExponential {
         max: max_retries,
         fixed: FIXED_RETRIES,
@@ -65,42 +64,53 @@ impl Iterator for FixedThenExponential {
     }
 }
 
-/// Runs `action` and retries on errors deemed retryable by `should_retry`,
-/// sleeping between attempts according to `strategy`. Bails immediately on a
-/// non-retryable error; returns the last error if the strategy is exhausted.
-pub async fn with_retries<T, E, A, Fut, R>(
-    mut strategy: impl Iterator<Item = Duration>,
-    mut action: A,
-    mut should_retry: R,
-) -> Result<T, E>
+/// The retries left to one link.
+pub struct RetryBudget {
+    max_retries: u32,
+    schedule: FixedThenExponential,
+}
+
+impl RetryBudget {
+    pub fn new(max_retries: u32) -> Self {
+        Self {
+            max_retries,
+            schedule: retry_strategy(max_retries),
+        }
+    }
+
+    /// How long to wait before trying again after `e`, or `None` to give up.
+    ///
+    /// `progressed` tells that the failed attempt got further than the ones
+    /// before it. The schedule then starts over: a long download over a flaky
+    /// connection may be cut any number of times as long as it moves forward.
+    pub fn next_delay(&mut self, e: &DlmError, progressed: bool) -> Option<Duration> {
+        if !is_retryable_error(e) {
+            return None;
+        }
+        if progressed {
+            self.schedule = retry_strategy(self.max_retries);
+        }
+        self.schedule.next()
+    }
+}
+
+/// Runs `action` until it succeeds, sleeping for as long as `next_delay` says
+/// after each error. Returns the error once `next_delay` gives up on it.
+pub async fn with_retries<T, E, A, Fut, D>(mut action: A, mut next_delay: D) -> Result<T, E>
 where
     A: FnMut() -> Fut,
     Fut: Future<Output = Result<T, E>>,
-    R: FnMut(&E) -> bool,
+    D: FnMut(&E) -> Option<Duration>,
 {
     loop {
         match action().await {
             Ok(v) => return Ok(v),
-            Err(e) => {
-                if !should_retry(&e) {
-                    return Err(e);
-                }
-                match strategy.next() {
-                    Some(delay) => tokio::time::sleep(delay).await,
-                    None => return Err(e),
-                }
-            }
+            Err(e) => match next_delay(&e) {
+                Some(delay) => tokio::time::sleep(delay).await,
+                None => return Err(e),
+            },
         }
     }
-}
-
-pub fn retry_handler(e: &DlmError, pbm: &ProgressBarManager, link: &str) -> bool {
-    let should_retry = is_retryable_error(e);
-    if should_retry {
-        let msg = format!("Scheduling retry for {link} after error {e}");
-        pbm.warn_above_progress_bars(&msg);
-    }
-    should_retry
 }
 
 const fn is_retryable_error(e: &DlmError) -> bool {
@@ -169,89 +179,62 @@ mod retry_tests {
         assert_eq!(*s.last().unwrap(), MAX_WAIT);
     }
 
-    #[tokio::test]
-    async fn with_retries_returns_first_success_without_touching_strategy() {
-        // Empty strategy: if anything but the first call happened, the test
-        // would still see it (the `should_retry` path returns Err immediately
-        // when the strategy is empty). Successful first call must short-circuit.
-        let calls = Cell::new(0u32);
-        let result: Result<u32, &str> = with_retries(
-            std::iter::empty::<Duration>(),
-            || {
-                calls.set(calls.get() + 1);
-                async { Ok(42) }
-            },
-            |_| true,
-        )
-        .await;
-        assert_eq!(result, Ok(42));
-        assert_eq!(calls.get(), 1);
+    #[test]
+    fn budget_runs_out_without_progress() {
+        let mut budget = RetryBudget::new(2);
+        assert!(budget.next_delay(&DlmError::ConnectError, false).is_some());
+        assert!(budget.next_delay(&DlmError::ConnectError, false).is_some());
+        assert_eq!(budget.next_delay(&DlmError::ConnectError, false), None);
     }
 
-    #[tokio::test]
-    async fn with_retries_retries_until_success() {
+    #[test]
+    fn budget_starts_over_on_progress() {
+        let mut budget = RetryBudget::new(5);
+        for _ in 0..5 {
+            budget.next_delay(&DlmError::ConnectError, false);
+        }
+        assert_eq!(
+            budget.next_delay(&DlmError::ConnectError, true),
+            Some(BASE_WAIT),
+            "the wait goes back to its shortest as well"
+        );
+    }
+
+    #[test]
+    fn no_retry_when_disabled_or_pointless() {
+        let mut none = RetryBudget::new(0);
+        assert_eq!(none.next_delay(&DlmError::ConnectError, true), None);
+
+        let not_found = DlmError::ResponseStatusNotSuccess { status_code: 404 };
+        assert_eq!(RetryBudget::new(5).next_delay(&not_found, true), None);
+    }
+
+    /// Run an action failing `failures` times with `delays` retries allowed.
+    /// Returns its result and how many times it was called.
+    async fn run(failures: u32, delays: usize) -> (Result<u32, u32>, u32) {
         let calls = Cell::new(0u32);
-        let result: Result<&str, &str> = with_retries(
-            [Duration::ZERO; 5].into_iter(),
+        let mut delays = std::iter::repeat_n(Duration::ZERO, delays);
+        let result = with_retries(
             || {
                 let n = calls.get();
                 calls.set(n + 1);
-                async move { if n < 2 { Err("transient") } else { Ok("done") } }
+                async move { if n < failures { Err(n) } else { Ok(n) } }
             },
-            |_| true,
+            |_| delays.next(),
         )
         .await;
-        assert_eq!(result, Ok("done"));
-        // initial attempt + 2 retries.
-        assert_eq!(calls.get(), 3);
+        (result, calls.get())
     }
 
     #[tokio::test]
-    async fn with_retries_bails_immediately_on_non_retryable_error() {
-        let calls = Cell::new(0u32);
-        let result: Result<u32, &str> = with_retries(
-            [Duration::ZERO; 5].into_iter(),
-            || {
-                calls.set(calls.get() + 1);
-                async { Err("fatal") }
-            },
-            |_| false,
-        )
-        .await;
-        assert_eq!(result, Err("fatal"));
-        assert_eq!(calls.get(), 1);
+    async fn with_retries_stops_at_the_first_success() {
+        assert_eq!(run(0, 5).await, (Ok(0), 1));
+        assert_eq!(run(2, 5).await, (Ok(2), 3));
     }
 
     #[tokio::test]
-    async fn with_retries_returns_last_error_when_strategy_exhausted() {
-        let calls = Cell::new(0u32);
-        let result: Result<u32, &str> = with_retries(
-            [Duration::ZERO; 2].into_iter(),
-            || {
-                calls.set(calls.get() + 1);
-                async { Err("transient") }
-            },
-            |_| true,
-        )
-        .await;
-        assert_eq!(result, Err("transient"));
-        // initial attempt + 2 strategy entries = 3 calls before giving up.
-        assert_eq!(calls.get(), 3);
-    }
-
-    #[tokio::test]
-    async fn with_retries_empty_strategy_runs_once() {
-        let calls = Cell::new(0u32);
-        let result: Result<u32, &str> = with_retries(
-            std::iter::empty::<Duration>(),
-            || {
-                calls.set(calls.get() + 1);
-                async { Err("boom") }
-            },
-            |_| true,
-        )
-        .await;
-        assert_eq!(result, Err("boom"));
-        assert_eq!(calls.get(), 1);
+    async fn with_retries_returns_the_last_error_when_giving_up() {
+        assert_eq!(run(9, 0).await, (Err(0), 1));
+        assert_eq!(run(9, 2).await, (Err(2), 3));
     }
 }

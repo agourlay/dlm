@@ -4,6 +4,7 @@ mod dlm_error;
 mod downloader;
 mod file_link;
 mod headers;
+mod link_session;
 mod progress_bar_manager;
 mod retry;
 mod stats;
@@ -15,9 +16,10 @@ use crate::client::ClientConfig;
 use crate::dlm_error::DlmError;
 use crate::downloader::{DownloadContext, DownloadOutcome};
 use crate::progress_bar_manager::ProgressBarManager;
-use crate::retry::{retry_handler, retry_strategy, with_retries};
+use crate::retry::{RetryBudget, with_retries};
 use crate::stats::RunStats;
 use crate::user_agents::UserAgent;
+use crate::utils::print_stderr;
 use futures_util::stream::StreamExt;
 use std::path::Path;
 use std::pin::Pin;
@@ -36,7 +38,7 @@ async fn main() {
     std::process::exit(match result {
         Ok(()) => 0,
         Err(err) => {
-            eprintln!("{err}");
+            print_stderr(&err.to_string());
             1
         }
     });
@@ -140,7 +142,7 @@ fn spawn_signal_handler(token: CancellationToken) -> tokio::task::JoinHandle<()>
         signal::ctrl_c()
             .await
             .expect("ctrl-c signal should not fail");
-        eprintln!("Received second interrupt signal - force exiting");
+        print_stderr("Received second interrupt signal - force exiting");
         std::process::exit(1);
     })
 }
@@ -182,9 +184,11 @@ async fn process_line(
         return;
     }
     let (pbm, stats) = (ctx.pb_manager, ctx.stats);
-    let link = match line {
-        Ok(line) if is_empty_line(&line) => return,
-        Ok(line) => line,
+    let link = match &line {
+        Ok(line) => match link_on_line(line) {
+            Some(link) => link,
+            None => return,
+        },
         Err(e) => {
             // a link that could not even be read cannot be downloaded
             stats.record_failed();
@@ -200,12 +204,19 @@ async fn process_line(
     // polite fixed-then-exponential retries for network errors, raced against
     // ctrl-c so a download sleeping through its backoff (up to minutes) does
     // not hold up the shutdown
+    let session = ctx.new_session();
+    let mut retries = RetryBudget::new(retry);
     let result = tokio::select! {
         () = token.cancelled() => Err(DlmError::ProgramInterrupted),
         res = with_retries(
-            retry_strategy(retry),
-            || ctx.download_link(&link, &dl_pb),
-            |e: &DlmError| retry_handler(e, pbm, &link),
+            || ctx.download_link(link, &session, &dl_pb),
+            |e: &DlmError| {
+                let delay = retries.next_delay(e, session.take_progress())?;
+                pbm.warn_above_progress_bars(&format!(
+                    "Scheduling retry for {link} after error {e}"
+                ));
+                Some(delay)
+            },
         ) => res,
     };
 
@@ -231,9 +242,13 @@ async fn process_line(
     pbm.increment_global_progress();
 }
 
-fn is_empty_line(line: &str) -> bool {
-    let line = line.trim();
-    line.is_empty() || line.starts_with('#')
+/// The link on a line of the input file, `None` for blank and comment lines.
+///
+/// Some Windows editors start a file with a byte order mark, which is not
+/// whitespace to `trim` and would end up in the first link.
+fn link_on_line(line: &str) -> Option<&str> {
+    let link = line.trim_start_matches('\u{feff}').trim();
+    (!link.is_empty() && !link.starts_with('#')).then_some(link)
 }
 
 async fn count_non_empty_lines(input_file: &Path) -> Result<u64, DlmError> {
@@ -242,9 +257,35 @@ async fn count_non_empty_lines(input_file: &Path) -> Result<u64, DlmError> {
     let mut lines = reader.lines();
     let mut count = 0;
     while let Some(line) = lines.next_line().await? {
-        if !is_empty_line(&line) {
+        if link_on_line(&line).is_some() {
             count += 1;
         }
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod main_tests {
+    use super::link_on_line;
+
+    #[test]
+    fn blank_and_comment_lines_hold_no_link() {
+        for line in [
+            "",
+            "  \t",
+            "# comment",
+            "  # comment",
+            "\u{feff}",
+            "\u{feff}# x",
+        ] {
+            assert_eq!(link_on_line(line), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn links_are_trimmed_and_lose_a_byte_order_mark() {
+        for line in ["http://a/b", "  http://a/b \r", "\u{feff}http://a/b"] {
+            assert_eq!(link_on_line(line), Some("http://a/b"), "{line:?}");
+        }
+    }
 }

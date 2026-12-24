@@ -54,11 +54,11 @@ pub struct Arguments {
     #[arg(long, value_name = "proxy")]
     pub proxy: Option<String>,
 
-    /// Number of retries on network error
+    /// Number of retries on network error, counted anew when a download progresses
     #[arg(short, long, value_name = "retry", default_value_t = 10)]
     pub retry: u32,
 
-    /// Connection timeout in seconds
+    /// Connection timeout in seconds, also applied to downloads that stall
     // reject 0: a zero Duration makes reqwest's connect/read timeouts fire
     // immediately, breaking every download.
     #[arg(
@@ -69,7 +69,7 @@ pub struct Arguments {
     )]
     pub connection_timeout_secs: u32,
 
-    /// Read timeout in seconds (0 = wait indefinitely)
+    /// Read timeout in seconds (0 = wait indefinitely, even on stalled downloads)
     // 0 is allowed here (unlike --connection-timeout): it means "wait
     // indefinitely" for a slow server to start responding.
     #[arg(
@@ -222,13 +222,13 @@ mod args_tests {
     --proxy <proxy>
     HTTP proxy to use
     -r, --retry <retry>
-    Number of retries on network error
+    Number of retries on network error, counted anew when a download progresses
     [default: 10]
     --connection-timeout <connectionTimeoutSecs>
-    Connection timeout in seconds
+    Connection timeout in seconds, also applied to downloads that stall
     [default: 10]
     --read-timeout <readTimeoutSecs>
-    Read timeout in seconds (0 = wait indefinitely)
+    Read timeout in seconds (0 = wait indefinitely, even on stalled downloads)
     [default: 60]
     -k, --insecure
     Accept invalid TLS certificates
