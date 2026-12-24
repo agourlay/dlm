@@ -220,6 +220,37 @@ async fn redirect_resolves_filename() {
     assert_eq!(read(&dir.path().join("foo.bin")), FILE_BODY);
 }
 
+/// The name comes from where the redirects end, not from the first hop.
+#[tokio::test]
+async fn redirect_chain_resolves_filename_from_the_last_hop() {
+    let server = TestServer::start().await;
+
+    let (r, dir) = run_dlm(&[&server.url("/redirect-chain")]).await;
+
+    assert_eq!(r.code, 0, "{r}");
+    assert_eq!(read(&dir.path().join("foo.bin")), FILE_BODY);
+}
+
+#[tokio::test]
+async fn redirect_to_a_nameless_url_keeps_the_original_name() {
+    let server = TestServer::start().await;
+
+    let (r, dir) = run_dlm(&[&server.url("/redirect-to-root")]).await;
+
+    assert_eq!(r.code, 0, "{r}");
+    assert_eq!(read(&dir.path().join("redirect-to-root")), FILE_BODY);
+}
+
+#[tokio::test]
+async fn redirect_resolves_filename_when_head_is_rejected() {
+    let server = TestServer::start().await;
+
+    let (r, dir) = run_dlm(&[&server.url("/redirect-reject-head")]).await;
+
+    assert_eq!(r.code, 0, "{r}");
+    assert_eq!(read(&dir.path().join("no-head.bin")), FILE_BODY);
+}
+
 #[tokio::test]
 async fn relative_redirect_resolves_filename() {
     // `Location: /file/relative.bin` is relative; dlm must resolve it against
@@ -443,14 +474,9 @@ async fn random_user_agent_reaches_server() {
         "expected a browser UA, got '{ua}'"
     );
 
-    // The URL has no extension and no Content-Disposition, so both HTTP
-    // clients hit it (HEAD, redirect-check HEAD, GET). One random agent is
-    // drawn per run, not one per client.
+    // One random agent is drawn per run, not one per request (HEAD, GET).
     let seen = server.echo_user_agents();
-    assert!(
-        seen.len() >= 3,
-        "expected both clients to be used: {seen:?}"
-    );
+    assert!(seen.len() >= 2, "expected several requests: {seen:?}");
     assert!(
         seen.iter().all(|s| *s == seen[0]),
         "every request of a run should carry the same agent: {seen:?}"

@@ -1,4 +1,4 @@
-use crate::DlmError;
+use crate::dlm_error::DlmError;
 use async_channel::{Receiver, Sender};
 use console::style;
 use indicatif::{

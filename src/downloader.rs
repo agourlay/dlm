@@ -1,20 +1,17 @@
 use indicatif::{HumanBytes, ProgressBar};
-use reqwest::Client;
 use reqwest::header::RANGE;
+use reqwest::{Client, Response, StatusCode};
 use std::cmp::Ordering;
 use std::path::Path;
 use tokio::fs as tfs;
 use tokio::io::AsyncWriteExt;
 use tokio::time::{Duration, timeout};
 
-use crate::ProgressBarManager;
 use crate::client::{ClientConfig, make_client};
 use crate::dlm_error::DlmError;
-use crate::file_link::{FileLink, PART_SUFFIX};
-use crate::headers::{
-    content_disposition_value, content_length_value, location_value, parse_filename_header,
-    parse_metadata_from, supports_range_bytes,
-};
+use crate::file_link::{FileLink, FileName, PART_SUFFIX};
+use crate::headers::ResourceMetadata;
+use crate::progress_bar_manager::ProgressBarManager;
 use crate::stats::RunStats;
 
 /// What became of one link, along with the message to log for it.
@@ -35,12 +32,11 @@ impl DownloadOutcome {
 
 pub struct DownloadContext<'a> {
     client: Client,
-    client_no_redirect: Client,
     connection_timeout_secs: u32,
     read_timeout_secs: u32,
     output_dir: &'a Path,
-    pb_manager: &'a ProgressBarManager,
-    stats: &'a RunStats,
+    pub pb_manager: &'a ProgressBarManager,
+    pub stats: &'a RunStats,
 }
 
 impl<'a> DownloadContext<'a> {
@@ -51,8 +47,7 @@ impl<'a> DownloadContext<'a> {
         stats: &'a RunStats,
     ) -> Result<Self, DlmError> {
         Ok(Self {
-            client: make_client(client_config, true)?,
-            client_no_redirect: make_client(client_config, false)?,
+            client: make_client(client_config)?,
             connection_timeout_secs: client_config.connection_timeout_secs,
             read_timeout_secs: client_config.read_timeout_secs,
             output_dir,
@@ -61,82 +56,54 @@ impl<'a> DownloadContext<'a> {
         })
     }
 
-    /// Extract download metadata (content-length, range support, disposition filename).
-    ///
-    /// HEAD first. The disposition filename always comes from HEAD when HEAD
-    /// succeeded; otherwise from the ranged-GET probe.
-    async fn extract_metadata(
-        &self,
-        url: &str,
-    ) -> Result<(Option<u64>, bool, Option<String>), DlmError> {
+    /// Ask the server about the resource: HEAD first, falling back to a ranged
+    /// GET for whatever HEAD does not tell.
+    async fn fetch_metadata(&self, url: &str) -> Result<ResourceMetadata, DlmError> {
         let head = self.client.head(url).send().await?;
         let head_status = head.status();
 
-        // HEAD failed → derive the whole triple from a ranged GET. Not only
-        // for 405: presigned S3/GCS URLs are signed for GET and answer HEAD
-        // with 403, and some servers answer it 404 or 501. When the resource
-        // is really missing the GET fails too, and its status is the one
+        // HEAD failed → derive everything from a ranged GET. Not only for
+        // 405: presigned S3/GCS URLs are signed for GET and answer HEAD with
+        // 403, and some servers answer it 404 or 501. When the resource is
+        // really missing the GET fails too, and its status is the one
         // reported - no warning is logged for a fallback that went nowhere.
         if !head_status.is_success() {
-            let metadata = self.metadata_from_probe(url).await?;
+            let probe = ensure_success(self.range_probe(url).await?)?;
             self.pb_manager.warn_above_progress_bars(&format!(
                 "HEAD returned {head_status} for {url}, fell back to GET for metadata"
             ));
-            return Ok(metadata);
+            return Ok(ResourceMetadata::from_response(&probe));
         }
 
-        // HEAD succeeded — the disposition filename is taken from it.
-        let disposition = content_disposition_value(head.headers()).and_then(parse_filename_header);
+        let mut metadata = ResourceMetadata::from_response(&head);
 
-        // For length + range support: trust HEAD when it reports a real
+        // Trust HEAD on length and range support when it reports a real
         // length. Otherwise probe with a ranged GET - `Content-Length: 0` is a
         // sign HEAD is faked, and a missing one (chunked responses) does not
-        // mean the server cannot tell the size of a range or serve one.
-        let (length, supports_range) = match content_length_value(head.headers()) {
-            Some(n) if n > 0 => (Some(n), supports_range_bytes(head.headers())),
-            _ => self.length_and_range_from_probe(url).await?,
-        };
-
-        Ok((length, supports_range, disposition))
-    }
-
-    /// Full-triple fallback used when HEAD did not succeed.
-    /// A failed probe is fatal here because we have no other source of metadata.
-    async fn metadata_from_probe(
-        &self,
-        url: &str,
-    ) -> Result<(Option<u64>, bool, Option<String>), DlmError> {
-        let probe = self.range_probe(url).await?;
-        if !probe.status().is_success() {
-            return Err(DlmError::ResponseStatusNotSuccess {
-                status_code: probe.status().as_u16(),
-            });
+        // mean the server cannot tell the size of a range or serve one. The
+        // name still comes from HEAD.
+        if matches!(metadata.content_length, None | Some(0)) {
+            let probe = self.range_probe(url).await?;
+            if probe.status().is_success() {
+                let probed = ResourceMetadata::from_response(&probe);
+                metadata.content_length = probed.content_length;
+                metadata.supports_range = probed.supports_range;
+            } else {
+                self.pb_manager.warn_above_progress_bars(&format!(
+                    "GET fallback for metadata returned {} for {url}, proceeding without content-length",
+                    probe.status()
+                ));
+                metadata.content_length = None;
+                metadata.supports_range = false;
+            }
         }
-        Ok(parse_metadata_from(probe.status(), probe.headers()))
-    }
 
-    /// Length + range-support fallback used when HEAD succeeded but reported
-    /// no `Content-Length`, or `Content-Length: 0`. A failed probe is recoverable: log it and give up
-    /// on length/range, keeping the disposition filename from HEAD.
-    async fn length_and_range_from_probe(
-        &self,
-        url: &str,
-    ) -> Result<(Option<u64>, bool), DlmError> {
-        let probe = self.range_probe(url).await?;
-        if !probe.status().is_success() {
-            self.pb_manager.warn_above_progress_bars(&format!(
-                "GET fallback for metadata returned {} for {url}, proceeding without content-length",
-                probe.status()
-            ));
-            return Ok((None, false));
-        }
-        let (length, supports_range, _) = parse_metadata_from(probe.status(), probe.headers());
-        Ok((length, supports_range))
+        Ok(metadata)
     }
 
     /// Single-byte ranged GET used to coax metadata out of servers that don't
     /// answer HEAD properly. Returns the raw response for header inspection.
-    async fn range_probe(&self, url: &str) -> Result<reqwest::Response, DlmError> {
+    async fn range_probe(&self, url: &str) -> Result<Response, DlmError> {
         Ok(self
             .client
             .get(url)
@@ -145,7 +112,7 @@ impl<'a> DownloadContext<'a> {
             .await?)
     }
 
-    /// Download one link. Does not watch for ctrl-c itself: the caller races it
+    /// Download one link. Does not watch for ctrl-c itself: `process_line` races it
     /// against the cancellation token and drops it on interruption.
     pub async fn download_link(
         &self,
@@ -155,11 +122,10 @@ impl<'a> DownloadContext<'a> {
         let file_link = FileLink::new(raw_link)?;
 
         // When the filename is fully known from the URL, skip the HEAD request if the file exists
-        if file_link.extension.is_some() {
-            let filename = file_link.filename();
-            let final_file_path = self.output_dir.join(&filename);
+        if let FileName::Known(filename) = &file_link.name {
+            let final_file_path = self.output_dir.join(filename);
             if final_file_path.exists() {
-                return already_completed_message(&final_file_path, &filename).await;
+                return already_completed_message(&final_file_path, filename).await;
             }
         }
 
@@ -168,22 +134,19 @@ impl<'a> DownloadContext<'a> {
 
     async fn download(
         &self,
-        mut file_link: FileLink,
+        file_link: FileLink,
         pb_dl: &ProgressBar,
     ) -> Result<DownloadOutcome, DlmError> {
-        // extract metadata with a HEAD request, falling back to GET if needed
-        let (content_length, supports_range, disposition_filename) =
-            self.extract_metadata(&file_link.url).await?;
+        let FileLink { url, name } = file_link;
+        let metadata = self.fetch_metadata(&url).await?;
 
-        // resolve filename and extension if not already known from the URL
-        if file_link.extension.is_none() {
-            self.resolve_filename(&mut file_link, disposition_filename)
-                .await?;
-        }
-
-        let filename = file_link.filename();
-        let output_dir = self.output_dir;
-        let final_file_path = output_dir.join(&filename);
+        let filename = match name {
+            FileName::Known(filename) => filename,
+            FileName::Placeholder(placeholder) => {
+                self.resolve_filename(&url, placeholder, &metadata)
+            }
+        };
+        let final_file_path = self.output_dir.join(&filename);
 
         // skip completed download (needed for the case where filename was resolved via headers)
         if final_file_path.exists() {
@@ -194,41 +157,63 @@ impl<'a> DownloadContext<'a> {
         pb_dl.set_message(self.pb_manager.message_progress_bar(&filename));
         // Unset an unknown length explicitly: the bar may carry the total of
         // an earlier attempt, and indicatif's `reset` leaves the length alone.
-        match content_length {
+        match metadata.content_length {
             Some(total_size) => pb_dl.set_length(total_size),
             None => pb_dl.unset_length(),
         }
 
-        let tmp_name = output_dir.join(format!("{filename}{PART_SUFFIX}"));
+        let tmp_name = self.output_dir.join(format!("{filename}{PART_SUFFIX}"));
         let resume_action = compute_resume_action(
             pb_dl,
             self.pb_manager,
-            content_length,
-            supports_range,
+            metadata.content_length,
+            metadata.supports_range,
             &tmp_name,
         )
         .await?;
 
-        // Fast-path: the .part already holds the complete body (e.g. a prior
-        // run was killed between the last chunk and the rename). Finalize it
-        // without issuing a GET.
-        if matches!(resume_action, ResumeAction::AlreadyComplete) {
-            let final_file_size = tfs::metadata(&tmp_name).await?.len();
-            return finalize_download(&tmp_name, &final_file_path, &filename, final_file_size)
-                .await;
-        }
+        let range = match resume_action {
+            ResumeAction::Fresh => None,
+            ResumeAction::Resume(range) => Some(range),
+            // Fast-path: the .part already holds the complete body (e.g. a
+            // prior run was killed between the last chunk and the rename).
+            // Finalize it without issuing a GET.
+            ResumeAction::AlreadyComplete => {
+                let size = tfs::metadata(&tmp_name).await?.len();
+                return finalize_download(&tmp_name, &final_file_path, &filename, size).await;
+            }
+        };
 
-        // build and send the download request
-        let mut request = self.client.get(&file_link.url);
-        if let ResumeAction::Resume(range) = &resume_action {
+        let (response, file) = self
+            .start_transfer(&url, range, &tmp_name, &filename, pb_dl)
+            .await?;
+        let final_file_size = self.stream_to_file(response, file, pb_dl).await?;
+        self.check_complete(metadata.content_length, final_file_size, &filename)?;
+        finalize_download(&tmp_name, &final_file_path, &filename, final_file_size).await
+    }
+
+    /// Send the download request, for the rest of the body when `range` is
+    /// given, and open the `.part` file its response is to be written to.
+    async fn start_transfer(
+        &self,
+        url: &str,
+        range: Option<String>,
+        tmp_name: &Path,
+        filename: &str,
+        pb_dl: &ProgressBar,
+    ) -> Result<(Response, tfs::File), DlmError> {
+        let resuming = range.is_some();
+        let mut request = self.client.get(url);
+        if let Some(range) = range {
             request = request.header(RANGE, range);
         }
-        let mut dl_response = request.send().await?;
-        let status = dl_response.status();
-        if !status.is_success() {
-            return Err(DlmError::ResponseStatusNotSuccess {
-                status_code: status.as_u16(),
-            });
+        let response = ensure_success(request.send().await?)?;
+        let status = response.status();
+
+        // no need for a BufWriter because the HTTP chunks are rather large
+        if resuming && status == StatusCode::PARTIAL_CONTENT {
+            let file = tfs::OpenOptions::new().append(true).open(tmp_name).await?;
+            return Ok((response, file));
         }
 
         // A resume only holds if the server actually answers with a partial
@@ -236,32 +221,25 @@ impl<'a> DownloadContext<'a> {
         // `Range` header on GET and reply `200` with the whole resource:
         // appending that to the `.part` would corrupt it, so the download
         // restarts from scratch instead.
-        let append_to_part = match &resume_action {
-            ResumeAction::Resume(_) if status == reqwest::StatusCode::PARTIAL_CONTENT => true,
-            ResumeAction::Resume(_) => {
-                let log = format!(
-                    "Server ignored the range request for {filename} and answered {status}, restarting the download from scratch"
-                );
-                self.pb_manager.warn_above_progress_bars(&log);
-                prime_position(pb_dl, 0);
-                false
-            }
-            _ => false,
-        };
+        if resuming {
+            self.pb_manager.warn_above_progress_bars(&format!(
+                "Server ignored the range request for {filename} and answered {status}, restarting the download from scratch"
+            ));
+            prime_position(pb_dl, 0);
+        }
+        // truncates any stale .part
+        let file = tfs::File::create(tmp_name).await?;
+        Ok((response, file))
+    }
 
-        // create/open file.part
-        // no need for a BufWriter because the HTTP chunks are rather large
-        let mut file = if append_to_part {
-            tfs::OpenOptions::new()
-                .append(true)
-                .create(false)
-                .open(&tmp_name)
-                .await?
-        } else {
-            // truncates any stale .part (AlreadyComplete is handled above)
-            tfs::File::create(&tmp_name).await?
-        };
-
+    /// Write the body to `file` chunk by chunk, and return the size the file
+    /// ends up with - what a resumed `.part` already held included.
+    async fn stream_to_file(
+        &self,
+        mut response: Response,
+        mut file: tfs::File,
+        pb_dl: &ProgressBar,
+    ) -> Result<u64, DlmError> {
         // Two distinct timeouts guard the body stream:
         // - `first_byte_timeout` bounds the wait for the server to *start*
         //   sending the body. Slow-to-respond servers (high time-to-first-byte,
@@ -275,17 +253,13 @@ impl<'a> DownloadContext<'a> {
         };
         let stall_timeout = Duration::from_secs(u64::from(self.connection_timeout_secs));
 
-        // incremental save chunk by chunk into part file
+        let mut next_timeout = first_byte_timeout;
         let mut first_chunk = true;
         loop {
-            let next_chunk = dl_response.chunk();
-            let chunk = if first_chunk {
-                match first_byte_timeout {
-                    Some(t) => timeout(t, next_chunk).await??,
-                    None => next_chunk.await?,
-                }
-            } else {
-                timeout(stall_timeout, next_chunk).await??
+            let next_chunk = response.chunk();
+            let chunk = match next_timeout {
+                Some(t) => timeout(t, next_chunk).await??,
+                None => next_chunk.await?,
             };
             let Some(chunk) = chunk else { break };
             if first_chunk {
@@ -296,6 +270,7 @@ impl<'a> DownloadContext<'a> {
                 // estimator (Reset::Elapsed).
                 pb_dl.reset_elapsed();
                 first_chunk = false;
+                next_timeout = Some(stall_timeout);
             }
             file.write_all(&chunk).await?;
             let chunk_len = chunk.len() as u64;
@@ -306,87 +281,67 @@ impl<'a> DownloadContext<'a> {
         }
         file.flush().await?; // flush buffer → OS
         file.sync_all().await?; // sync OS → disk
-        let final_file_size = file.metadata().await?.len();
+        Ok(file.metadata().await?.len())
+    }
 
-        // check download complete
-        match content_length {
-            Some(expected) if final_file_size != expected => {
-                return Err(DlmError::IncompleteDownload {
-                    expected,
-                    actual: final_file_size,
-                });
+    /// Check the size on disk against the one the server announced, if any.
+    fn check_complete(
+        &self,
+        expected: Option<u64>,
+        actual: u64,
+        filename: &str,
+    ) -> Result<(), DlmError> {
+        match expected {
+            Some(expected) if actual != expected => {
+                Err(DlmError::IncompleteDownload { expected, actual })
             }
+            Some(_) => Ok(()),
             None => {
                 self.pb_manager.warn_above_progress_bars(&format!(
-                    "No Content-Length available for {}, cannot verify download completeness",
-                    filename
+                    "No Content-Length available for {filename}, cannot verify download completeness"
                 ));
+                Ok(())
             }
-            _ => {}
         }
-
-        finalize_download(&tmp_name, &final_file_path, &filename, final_file_size).await
     }
 
-    /// Resolve filename when the URL does not contain the extension (e.g. redirect).
-    /// Mutates the FileLink in place with the resolved extension and filename.
-    async fn resolve_filename(
-        &self,
-        file_link: &mut FileLink,
-        disposition_filename: Option<String>,
-    ) -> Result<(), DlmError> {
-        // The Content-Disposition name is the server's own word on what the
-        // file is called, so it is used as is - extension or not (`README`).
-        if let Some(fh) = disposition_filename {
-            let (ext, filename) = FileLink::extract_extension_from_filename(&fh);
-            file_link.extension = ext;
-            file_link.filename_without_extension = filename;
-            return Ok(());
-        }
-
-        // check if it is maybe a redirect
-        match self
-            .compute_filename_from_location_header(&file_link.url)
-            .await?
-        {
-            None => {
-                let msg = format!("No extension found for {}", file_link.url);
-                self.pb_manager.warn_above_progress_bars(&msg);
-            }
-            Some(fl) => {
-                file_link.extension = fl.extension;
-                file_link.filename_without_extension = fl.filename_without_extension;
-            }
-        }
-        Ok(())
-    }
-
-    async fn compute_filename_from_location_header(
+    /// Name a file whose URL does not: after `Content-Disposition`, then after
+    /// the URL the request was redirected to, then after the placeholder.
+    fn resolve_filename(
         &self,
         url: &str,
-    ) -> Result<Option<FileLink>, DlmError> {
-        let head_result = self.client_no_redirect.head(url).send().await?;
-        if head_result.status().is_redirection() {
-            // https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Location
-            match location_value(head_result.headers()) {
-                None => Ok(None),
-                Some(location) => {
-                    // `Location` may be relative (`/files/a.zip`), so it is
-                    // resolved against the URL that was requested.
-                    let target = reqwest::Url::parse(url)
-                        .and_then(|base| base.join(location))
-                        .map_err(|e| {
-                            DlmError::other(format!(
-                                "could not resolve redirect location '{location}' for {url}: {e}"
-                            ))
-                        })?;
-                    let fl = FileLink::new(target.as_str())?;
-                    Ok(Some(fl))
-                }
-            }
-        } else {
-            Ok(None)
+        placeholder: String,
+        metadata: &ResourceMetadata,
+    ) -> String {
+        // The Content-Disposition name is the server's own word on what the
+        // file is called, so it is used as is - extension or not (`README`).
+        if let Some(filename) = &metadata.disposition_filename {
+            return filename.clone();
         }
+
+        // Without a redirect this derives the placeholder again. A target
+        // that names nothing (`https://example.com/`) is no reason to fail.
+        match FileName::from_url(&metadata.final_url) {
+            Some(FileName::Known(filename)) => filename,
+            Some(FileName::Placeholder(filename)) if filename != placeholder => filename,
+            _ => {
+                self.pb_manager
+                    .warn_above_progress_bars(&format!("No extension found for {url}"));
+                placeholder
+            }
+        }
+    }
+}
+
+/// Turn a non-success response into the error reporting its status.
+fn ensure_success(response: Response) -> Result<Response, DlmError> {
+    let status = response.status();
+    if status.is_success() {
+        Ok(response)
+    } else {
+        Err(DlmError::ResponseStatusNotSuccess {
+            status_code: status.as_u16(),
+        })
     }
 }
 
@@ -501,11 +456,9 @@ async fn finalize_download(
 ) -> Result<DownloadOutcome, DlmError> {
     // check if the destination already has a finished file
     if tfs::metadata(final_file_path).await.is_ok() {
-        let message = format!(
-            "Can't finalize download because the file {} already exists",
-            final_file_path.display()
-        );
-        return Err(DlmError::other(message));
+        return Err(DlmError::DestinationExists {
+            path: final_file_path.to_path_buf(),
+        });
     }
 
     // rename part file to final

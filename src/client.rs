@@ -2,7 +2,6 @@ use crate::dlm_error::DlmError;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
-use reqwest::redirect::Policy;
 use reqwest::{Client, Proxy};
 use std::time::Duration;
 
@@ -22,7 +21,7 @@ pub struct ClientConfig<'a> {
     pub headers: &'a [(String, String)],
 }
 
-pub fn make_client(config: &ClientConfig<'_>, redirect: bool) -> Result<Client, DlmError> {
+pub fn make_client(config: &ClientConfig<'_>) -> Result<Client, DlmError> {
     let connect_timeout = Duration::from_secs(u64::from(config.connection_timeout_secs));
     let client_builder = Client::builder()
         .connect_timeout(connect_timeout)
@@ -56,13 +55,7 @@ pub fn make_client(config: &ClientConfig<'_>, redirect: bool) -> Result<Client, 
         client_builder.default_headers(default_headers)
     };
 
-    let client_builder = if redirect {
-        // reqwest defaults to 10 redirects
-        client_builder.redirect(Policy::default())
-    } else {
-        client_builder.redirect(Policy::none())
-    };
-
+    // redirects are followed, up to reqwest's default of 10
     Ok(client_builder.build()?)
 }
 

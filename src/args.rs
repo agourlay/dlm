@@ -1,177 +1,144 @@
-use crate::DlmError;
-use crate::DlmError::CliArgumentError;
-use crate::user_agents::UserAgent;
-use crate::user_agents::UserAgent::{CustomUserAgent, RandomUserAgent};
-use crate::user_agents::print_user_agents;
-use clap::{Arg, Command};
-use clap::{crate_authors, crate_description, crate_name, crate_version};
-use std::path::{Path, PathBuf};
-
-fn command() -> Command {
-    Command::new(crate_name!())
-        .version(crate_version!())
-        .author(crate_authors!("\n"))
-        .about(crate_description!())
-        .arg(
-            Arg::new("url")
-                .help("Direct URL to download")
-                .value_name("URL")
-                .index(1)
-                .num_args(1)
-                .required(false)
-                .conflicts_with("inputFile"),
-        )
-        .arg(
-            Arg::new("maxConcurrentDownloads")
-                .help("Maximum number of concurrent downloads")
-                .long("max-concurrent")
-                .short('m')
-                .num_args(1)
-                // reject 0: no progress bar would ever be available to claim,
-                // so every download would block forever.
-                .value_parser(clap::value_parser!(u32).range(1..))
-                .default_value("2"),
-        )
-        .arg(
-            Arg::new("inputFile")
-                .help("Input file with links")
-                .long("input-file")
-                .short('i')
-                .num_args(1)
-                .conflicts_with("url"),
-        )
-        .arg(
-            Arg::new("outputDir")
-                .help("Output directory for downloads")
-                .long("output-dir")
-                .short('o')
-                .default_value(".")
-                .num_args(1),
-        )
-        .arg(
-            Arg::new("userAgent")
-                .help("User-Agent header to use")
-                .long("user-agent")
-                .short('u')
-                .num_args(1)
-                .required(false),
-        )
-        .arg(
-            Arg::new("randomUserAgent")
-                .help("Use a random User-Agent header")
-                .long("random-user-agent")
-                .required(false)
-                .action(clap::ArgAction::SetTrue),
-        )
-        .arg(
-            Arg::new("listUserAgents")
-                .help("Print the built-in User-Agent pool and exit")
-                .long("list-user-agents")
-                .action(clap::ArgAction::SetTrue),
-        )
-        .arg(
-            Arg::new("proxy")
-                .help("HTTP proxy to use")
-                .long("proxy")
-                .num_args(1)
-                .required(false),
-        )
-        .arg(
-            Arg::new("retry")
-                .help("Number of retries on network error")
-                .long("retry")
-                .short('r')
-                .default_value("10")
-                .value_parser(clap::value_parser!(u32))
-                .num_args(1)
-                .required(false),
-        )
-        .arg(
-            Arg::new("connectionTimeoutSecs")
-                .help("Connection timeout in seconds")
-                .long("connection-timeout")
-                .default_value("10")
-                // reject 0: a zero Duration makes reqwest's connect/read
-                // timeouts fire immediately, breaking every download.
-                .value_parser(clap::value_parser!(u32).range(1..))
-                .num_args(1)
-                .required(false),
-        )
-        .arg(
-            Arg::new("readTimeoutSecs")
-                .help("Read timeout in seconds (0 = wait indefinitely)")
-                .long("read-timeout")
-                .default_value("60")
-                // 0 is allowed here (unlike --connection-timeout): it means
-                // "wait indefinitely" for a slow server to start responding.
-                .value_parser(clap::value_parser!(u32))
-                .num_args(1)
-                .required(false),
-        )
-        .arg(
-            Arg::new("insecure")
-                .help("Accept invalid TLS certificates")
-                .long("insecure")
-                .short('k')
-                .action(clap::ArgAction::SetTrue),
-        )
-        .arg(
-            Arg::new("header")
-                .help("Custom request header (repeatable, format 'Name: Value')")
-                .long("header")
-                .short('H')
-                .num_args(1)
-                .action(clap::ArgAction::Append)
-                .required(false),
-        )
-        .arg(
-            Arg::new("user")
-                .help("Basic auth credentials in format 'user:password'")
-                .long("user")
-                .num_args(1)
-                .required(false),
-        )
-        .arg(
-            Arg::new("no-color")
-                .help("Disable coloured output (also honours the NO_COLOR env var)")
-                .long("no-color")
-                .action(clap::ArgAction::SetTrue),
-        )
-}
+use crate::dlm_error::DlmError::{self, CliArgumentError};
+use crate::user_agents::{UserAgent, print_user_agents};
+use clap::Parser;
+use std::convert::Infallible;
+use std::path::PathBuf;
 
 pub enum Input {
-    File(String),
+    File(PathBuf),
     Url(String),
 }
 
+// Not a doc comment: clap would print it instead of the crate description.
+// The doc comments on the fields are their `--help` text.
+#[derive(Parser)]
+#[command(version, author, about)]
 pub struct Arguments {
-    pub input: Input,
+    /// Direct URL to download
+    #[arg(value_name = "URL", conflicts_with = "input_file")]
+    url: Option<String>,
+
+    /// Maximum number of concurrent downloads
+    // reject 0: no progress bar would ever be available to claim, so every
+    // download would block forever.
+    #[arg(
+        short,
+        long = "max-concurrent",
+        value_name = "maxConcurrentDownloads",
+        default_value_t = 2,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
     pub max_concurrent_downloads: u32,
+
+    /// Input file with links
+    #[arg(short, long, value_name = "inputFile", value_parser = trimmed_path)]
+    input_file: Option<PathBuf>,
+
+    /// Output directory for downloads
+    #[arg(short, long, value_name = "outputDir", default_value = ".", value_parser = trimmed_path)]
     pub output_dir: PathBuf,
-    pub user_agent: Option<UserAgent>,
+
+    /// User-Agent header to use
+    #[arg(short, long, value_name = "userAgent")]
+    user_agent: Option<String>,
+
+    /// Use a random User-Agent header
+    #[arg(long)]
+    random_user_agent: bool,
+
+    /// Print the built-in User-Agent pool and exit
+    #[arg(long)]
+    list_user_agents: bool,
+
+    /// HTTP proxy to use
+    #[arg(long, value_name = "proxy")]
     pub proxy: Option<String>,
+
+    /// Number of retries on network error
+    #[arg(short, long, value_name = "retry", default_value_t = 10)]
     pub retry: u32,
+
+    /// Connection timeout in seconds
+    // reject 0: a zero Duration makes reqwest's connect/read timeouts fire
+    // immediately, breaking every download.
+    #[arg(
+        long = "connection-timeout",
+        value_name = "connectionTimeoutSecs",
+        default_value_t = 10,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
     pub connection_timeout_secs: u32,
+
+    /// Read timeout in seconds (0 = wait indefinitely)
+    // 0 is allowed here (unlike --connection-timeout): it means "wait
+    // indefinitely" for a slow server to start responding.
+    #[arg(
+        long = "read-timeout",
+        value_name = "readTimeoutSecs",
+        default_value_t = 60
+    )]
     pub read_timeout_secs: u32,
+
+    /// Accept invalid TLS certificates
+    #[arg(short = 'k', long)]
     pub insecure: bool,
-    pub no_color: bool,
+
+    /// Custom request header (repeatable, format 'Name: Value')
+    #[arg(short = 'H', long = "header", value_name = "header", value_parser = parse_header)]
     pub headers: Vec<(String, String)>,
-    pub basic_auth: Option<(String, String)>,
+
+    /// Basic auth credentials in format 'user:password'
+    // Kept raw rather than given a value parser: clap quotes a rejected value
+    // in its error, which would print the credentials.
+    #[arg(long, value_name = "user")]
+    user: Option<String>,
+
+    /// Disable coloured output (also honours the NO_COLOR env var)
+    #[arg(long)]
+    pub no_color: bool,
+}
+
+impl Arguments {
+    /// Where the links come from: a URL or an existing input file.
+    pub fn input(&self) -> Result<Input, DlmError> {
+        match (&self.url, &self.input_file) {
+            (Some(url), None) => Ok(Input::Url(url.trim().to_string())),
+            (None, Some(file)) if file.is_file() => Ok(Input::File(file.clone())),
+            (None, Some(_)) => Err(CliArgumentError {
+                message: "'inputFile' does not exist".to_string(),
+            }),
+            // clap already rejects having both
+            (None, None) | (Some(_), Some(_)) => Err(CliArgumentError {
+                message: "provide either a URL or --input-file".to_string(),
+            }),
+        }
+    }
+
+    pub fn user_agent(&self) -> Option<UserAgent> {
+        match &self.user_agent {
+            Some(user_agent) => Some(UserAgent::CustomUserAgent(user_agent.clone())),
+            None => self.random_user_agent.then_some(UserAgent::RandomUserAgent),
+        }
+    }
+
+    /// The `--user` credentials as `(user, password)`.
+    pub fn basic_auth(&self) -> Result<Option<(String, String)>, DlmError> {
+        self.user.as_deref().map(parse_basic_auth).transpose()
+    }
+}
+
+fn trimmed_path(raw: &str) -> Result<PathBuf, Infallible> {
+    Ok(PathBuf::from(raw.trim()))
 }
 
 /// Parse a single `Name: Value` header argument.
-fn parse_header(raw: &str) -> Result<(String, String), DlmError> {
-    let (name, value) = raw.split_once(':').ok_or_else(|| CliArgumentError {
-        message: format!("invalid header '{raw}', expected 'Name: Value'"),
-    })?;
+fn parse_header(raw: &str) -> Result<(String, String), String> {
+    let (name, value) = raw.split_once(':').ok_or("expected 'Name: Value'")?;
     let name = name.trim();
-    let value = value.trim();
     if name.is_empty() {
-        return Err(CliArgumentError {
-            message: format!("invalid header '{raw}', name cannot be empty"),
-        });
+        return Err("name cannot be empty".to_string());
     }
-    Ok((name.to_string(), value.to_string()))
+    Ok((name.to_string(), value.trim().to_string()))
 }
 
 /// Parse a `user:password` basic-auth argument. The password may contain colons.
@@ -188,123 +155,37 @@ fn parse_basic_auth(raw: &str) -> Result<(String, String), DlmError> {
 }
 
 pub fn get_args() -> Result<Arguments, DlmError> {
-    let command = command();
-    let matches = command.get_matches();
+    let args = Arguments::parse();
 
     // Print-and-exit flags handled before any URL/input validation,
     // so `dlm --list-user-agents` works without other arguments.
-    if matches.get_flag("listUserAgents") {
+    if args.list_user_agents {
         print_user_agents();
         std::process::exit(0);
     }
 
-    let max_concurrent_downloads: u32 = *matches
-        .get_one("maxConcurrentDownloads")
-        .expect("impossible");
-
-    let url = matches.get_one::<String>("url");
-    let input_file = matches.get_one::<String>("inputFile");
-
-    // Process mutually exclusive inputs
-    let input = match (url, input_file) {
-        (None, None) | (Some(_), Some(_)) => Err(CliArgumentError {
-            message: "provide either a URL or --input-file".to_string(),
-        }),
-        (Some(url), None) => Ok(Input::Url(url.trim().to_string())),
-        (None, Some(file)) => {
-            let input_file = file.trim();
-            if Path::new(input_file).is_file() {
-                Ok(Input::File(input_file.to_string()))
-            } else {
-                Err(CliArgumentError {
-                    message: "'inputFile' does not exist".to_string(),
-                })
-            }
-        }
-    };
-    let input = input?;
-
-    let output_dir = PathBuf::from(
-        matches
-            .get_one::<String>("outputDir")
-            .expect("impossible")
-            .trim(),
-    );
-    if !output_dir.is_dir() {
+    if !args.output_dir.is_dir() {
         return Err(CliArgumentError {
             message: "'outputDir' does not exist".to_string(),
         });
     }
-
-    let user_agent: Option<UserAgent> = match matches.get_one::<String>("userAgent") {
-        Some(user_agent) => Some(CustomUserAgent(user_agent.clone())),
-        None if matches.get_flag("randomUserAgent") => Some(RandomUserAgent),
-        _ => None,
-    };
-
-    let proxy: Option<String> = matches.get_one::<String>("proxy").cloned();
-
-    // safe match because of default value
-    let retry = matches
-        .get_one::<u32>("retry")
-        .copied()
-        .expect("impossible");
-
-    // safe match because of default value
-    let connection_timeout_secs = matches
-        .get_one::<u32>("connectionTimeoutSecs")
-        .copied()
-        .expect("impossible");
-
-    // safe match because of default value
-    let read_timeout_secs = matches
-        .get_one::<u32>("readTimeoutSecs")
-        .copied()
-        .expect("impossible");
-
-    let insecure = matches.get_flag("insecure");
-    let no_color = matches.get_flag("no-color");
-
-    let headers = matches
-        .get_many::<String>("header")
-        .into_iter()
-        .flatten()
-        .map(|s| parse_header(s))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let basic_auth = matches
-        .get_one::<String>("user")
-        .map(|s| parse_basic_auth(s))
-        .transpose()?;
-
-    Ok(Arguments {
-        input,
-        max_concurrent_downloads,
-        output_dir,
-        user_agent,
-        proxy,
-        retry,
-        connection_timeout_secs,
-        read_timeout_secs,
-        insecure,
-        no_color,
-        headers,
-        basic_auth,
-    })
+    Ok(args)
 }
 
 #[cfg(test)]
 mod args_tests {
-    use crate::args::command;
+    use super::{Arguments, Input};
+    use crate::user_agents::UserAgent;
+    use clap::{CommandFactory, Parser};
 
     #[test]
     fn verify_assert_command() {
-        command().debug_assert();
+        Arguments::command().debug_assert();
     }
 
     #[test]
     fn verify_help_command() {
-        let help = command().term_width(80).render_long_help();
+        let help = Arguments::command().term_width(80).render_long_help();
         let help_str = format!("{help}");
         let normalize = |s: &str| {
             s.lines()
@@ -364,6 +245,55 @@ mod args_tests {
     ",
         );
         assert_eq!(actual, expected);
+    }
+
+    fn parse(args: &[&str]) -> Arguments {
+        Arguments::try_parse_from([&["dlm"], args].concat()).unwrap()
+    }
+
+    #[test]
+    fn defaults() {
+        let args = parse(&["http://example.com/a.bin"]);
+        assert_eq!(args.max_concurrent_downloads, 2);
+        assert_eq!(args.retry, 10);
+        assert_eq!(args.connection_timeout_secs, 10);
+        assert_eq!(args.read_timeout_secs, 60);
+        assert_eq!(args.output_dir, std::path::Path::new("."));
+        assert!(args.user_agent().is_none());
+        assert!(args.basic_auth().unwrap().is_none());
+        assert!(matches!(args.input(), Ok(Input::Url(url)) if url == "http://example.com/a.bin"));
+    }
+
+    #[test]
+    fn input_is_required_and_exclusive() {
+        assert!(parse(&[]).input().is_err());
+        assert!(Arguments::try_parse_from(["dlm", "http://e.com/a", "-i", "links.txt"]).is_err());
+    }
+
+    #[test]
+    fn user_agent_flags() {
+        assert!(matches!(
+            parse(&["-u", "me/1.0"]).user_agent(),
+            Some(UserAgent::CustomUserAgent(ua)) if ua == "me/1.0"
+        ));
+        assert!(matches!(
+            parse(&["--random-user-agent"]).user_agent(),
+            Some(UserAgent::RandomUserAgent)
+        ));
+    }
+
+    #[test]
+    fn headers_accumulate() {
+        let args = parse(&["-H", "A: 1", "--header", "B: 2"]);
+        let pair = |n: &str, v: &str| (n.to_string(), v.to_string());
+        assert_eq!(args.headers, [pair("A", "1"), pair("B", "2")]);
+    }
+
+    /// A malformed `--user` must not have its value echoed back.
+    #[test]
+    fn rejected_credentials_are_not_printed() {
+        let err = parse(&["--user", "s3cret"]).basic_auth().unwrap_err();
+        assert!(!err.to_string().contains("s3cret"), "{err}");
     }
 
     #[test]

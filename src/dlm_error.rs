@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use thiserror::Error;
 use tokio::task::JoinError;
 use tokio::time::error::Elapsed;
@@ -32,14 +33,14 @@ pub enum DlmError {
     ProgramInterrupted,
     #[error("{failed} of {processed} downloads failed")]
     DownloadsFailed { failed: u64, processed: u64 },
-    #[error("other error - {message}")]
-    Other { message: String },
-}
-
-impl DlmError {
-    pub fn other(message: String) -> Self {
-        Self::Other { message }
-    }
+    #[error("invalid URL '{url}' - {reason}")]
+    InvalidUrl { url: String, reason: String },
+    #[error("could not derive a file name from '{url}'")]
+    NoFileName { url: String },
+    #[error("can't finalize download because the file {} already exists", path.display())]
+    DestinationExists { path: PathBuf },
+    #[error("HTTP client error - {e}")]
+    HttpClientError { e: reqwest::Error },
 }
 
 impl From<reqwest::Error> for DlmError {
@@ -51,7 +52,7 @@ impl From<reqwest::Error> for DlmError {
         } else if e.is_body() || e.is_decode() {
             Self::ResponseBodyError
         } else {
-            Self::other(e.to_string())
+            Self::HttpClientError { e }
         }
     }
 }

@@ -1,4 +1,5 @@
-use crate::{DlmError, ProgressBarManager};
+use crate::dlm_error::DlmError;
+use crate::progress_bar_manager::ProgressBarManager;
 use std::future::Future;
 use std::time::Duration;
 

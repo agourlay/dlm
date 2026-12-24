@@ -87,6 +87,10 @@ impl TestServer {
             .route("/zero-cl/{name}", any(zero_content_length_head))
             .route("/redirect/{name}", get(redirect_to_file))
             .route("/redirect-no-ext", get(redirect_no_ext))
+            .route("/", get(serve_root))
+            .route("/redirect-chain", get(redirect_chain))
+            .route("/redirect-to-root", get(redirect_to_root))
+            .route("/redirect-reject-head", any(redirect_reject_head))
             .route("/redirect-relative", get(redirect_relative))
             .route("/disposition/{name}", get(content_disposition))
             .route("/auth/{name}", get(basic_auth_required))
@@ -244,6 +248,28 @@ async fn redirect_to_file(Path(name): Path<String>, State(state): State<ServerSt
 /// derive the filename when the original URL had no extension.
 async fn redirect_no_ext(State(state): State<ServerState>) -> Response {
     redirect(&format!("{}/file/foo.bin", state.origin))
+}
+
+/// Two hops: 302 to /redirect-no-ext, which itself redirects to the file.
+async fn redirect_chain() -> Response {
+    redirect("/redirect-no-ext")
+}
+
+/// 302 to `/`, a target no file name can be derived from.
+async fn redirect_to_root() -> Response {
+    redirect("/")
+}
+
+async fn serve_root(headers: HeaderMap) -> Response {
+    serve_with_range(FILE_BODY, &headers, true)
+}
+
+/// HEAD answers 405, only GET redirects to the file.
+async fn redirect_reject_head(method: Method) -> Response {
+    if method == Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    redirect("/file/no-head.bin")
 }
 
 /// 302 with a relative `Location: /file/relative.bin`, which servers are

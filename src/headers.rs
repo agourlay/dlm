@@ -1,15 +1,15 @@
 use percent_encoding::percent_decode_str;
-use reqwest::StatusCode;
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, HeaderMap, LOCATION,
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, HeaderMap,
 };
+use reqwest::{Response, StatusCode, Url};
 use std::path::Path;
 
 use crate::file_link::cleanup_filename;
 
 /// Total size from a `Content-Range` header: `bytes 0-0/12345` → 12345.
 /// `None` when the header is missing or the total is unknown (`bytes 0-0/*`).
-pub fn content_range_total_size(headers: &HeaderMap) -> Option<u64> {
+fn content_range_total_size(headers: &HeaderMap) -> Option<u64> {
     headers
         .get(CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
@@ -17,53 +17,69 @@ pub fn content_range_total_size(headers: &HeaderMap) -> Option<u64> {
         .and_then(|(_, total)| total.trim().parse().ok())
 }
 
-pub fn content_length_value(headers: &HeaderMap) -> Option<u64> {
+fn content_length_value(headers: &HeaderMap) -> Option<u64> {
     headers
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok())
 }
 
-pub fn supports_range_bytes(headers: &HeaderMap) -> bool {
+fn supports_range_bytes(headers: &HeaderMap) -> bool {
     headers
         .get(ACCEPT_RANGES)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("bytes"))
 }
 
-pub fn content_disposition_value(headers: &HeaderMap) -> Option<&str> {
+fn content_disposition_value(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(CONTENT_DISPOSITION)
         .and_then(|v| v.to_str().ok())
 }
 
-pub fn location_value(headers: &HeaderMap) -> Option<&str> {
-    headers.get(LOCATION).and_then(|v| v.to_str().ok())
+/// What the response to a metadata request says about the resource.
+#[derive(Debug)]
+pub struct ResourceMetadata {
+    /// Size of the whole resource, when the server tells.
+    pub content_length: Option<u64>,
+    pub supports_range: bool,
+    /// Sanitized file name from `Content-Disposition`.
+    pub disposition_filename: Option<String>,
+    /// Where the request ended up once redirects were followed.
+    pub final_url: Url,
 }
 
-/// Pull `(content-length, supports range, disposition filename)` out of the
-/// response to a `Range: bytes=0-0` probe.
-///
-/// A partial answer (`206`, or any response carrying `Content-Range`) takes
-/// its size from the `Content-Range` total only: its `Content-Length` is the
-/// size of the one-byte slice, so a total the server leaves unknown
-/// (`bytes 0-0/*`) stays unknown. A `206` also proves range support on its
-/// own, whether or not `Accept-Ranges` is sent along. A server that ignored
-/// the range answers `200` with the whole body, whose `Content-Length` is the
-/// real size.
-pub fn parse_metadata_from(
-    status: StatusCode,
-    headers: &HeaderMap,
-) -> (Option<u64>, bool, Option<String>) {
-    let partial = status == StatusCode::PARTIAL_CONTENT;
-    let length = if partial || headers.contains_key(CONTENT_RANGE) {
-        content_range_total_size(headers)
-    } else {
-        content_length_value(headers)
-    };
-    let supports_range = partial || supports_range_bytes(headers);
-    let disposition = content_disposition_value(headers).and_then(parse_filename_header);
-    (length, supports_range, disposition)
+impl ResourceMetadata {
+    pub fn from_response(response: &Response) -> Self {
+        Self::new(
+            response.url().clone(),
+            response.status(),
+            response.headers(),
+        )
+    }
+
+    /// A partial answer to a `Range: bytes=0-0` probe (`206`, or any response
+    /// carrying `Content-Range`) takes its size from the `Content-Range` total
+    /// only: its `Content-Length` is the size of the one-byte slice, so a
+    /// total the server leaves unknown (`bytes 0-0/*`) stays unknown. A `206`
+    /// also proves range support on its own, whether or not `Accept-Ranges` is
+    /// sent along. A server that ignored the range answers `200` with the
+    /// whole body, whose `Content-Length` is the real size.
+    fn new(final_url: Url, status: StatusCode, headers: &HeaderMap) -> Self {
+        let partial = status == StatusCode::PARTIAL_CONTENT;
+        let content_length = if partial || headers.contains_key(CONTENT_RANGE) {
+            content_range_total_size(headers)
+        } else {
+            content_length_value(headers)
+        };
+        Self {
+            content_length,
+            supports_range: partial || supports_range_bytes(headers),
+            disposition_filename: content_disposition_value(headers)
+                .and_then(parse_filename_header),
+            final_url,
+        }
+    }
 }
 
 /// The file name a `Content-Disposition` header suggests, sanitized.
@@ -72,7 +88,7 @@ pub fn parse_metadata_from(
 /// `UTF-8''my%20file.txt` or `UTF-8'en'my%20file.txt`) wins over the plain
 /// `filename` one, which is still used when `filename*` is missing or cannot
 /// be decoded.
-pub fn parse_filename_header(content_disposition: &str) -> Option<String> {
+fn parse_filename_header(content_disposition: &str) -> Option<String> {
     let params = header_params(content_disposition);
     let param = |name: &str| {
         params
@@ -407,6 +423,11 @@ mod headers_tests {
         h
     }
 
+    fn metadata(status: StatusCode, headers: &HeaderMap) -> ResourceMetadata {
+        let url = Url::parse("https://example.com/file").unwrap();
+        ResourceMetadata::new(url, status, headers)
+    }
+
     #[test]
     fn probe_206_takes_the_content_range_total() {
         let h = probe_headers(&[
@@ -414,9 +435,9 @@ mod headers_tests {
             (CONTENT_LENGTH, "1"),
             (ACCEPT_RANGES, "bytes"),
         ]);
-        let (len, range, _) = parse_metadata_from(StatusCode::PARTIAL_CONTENT, &h);
-        assert_eq!(len, Some(12345));
-        assert!(range);
+        let m = metadata(StatusCode::PARTIAL_CONTENT, &h);
+        assert_eq!(m.content_length, Some(12345));
+        assert!(m.supports_range);
     }
 
     /// `bytes 0-0/*`: the server does not know the total. The one-byte
@@ -424,29 +445,29 @@ mod headers_tests {
     #[test]
     fn probe_206_with_unknown_total_has_unknown_length() {
         let h = probe_headers(&[(CONTENT_RANGE, "bytes 0-0/*"), (CONTENT_LENGTH, "1")]);
-        let (len, _, _) = parse_metadata_from(StatusCode::PARTIAL_CONTENT, &h);
-        assert_eq!(len, None);
+        let m = metadata(StatusCode::PARTIAL_CONTENT, &h);
+        assert_eq!(m.content_length, None);
     }
 
     /// A 206 proves range support even without `Accept-Ranges`.
     #[test]
     fn probe_206_supports_range_without_accept_ranges() {
         let h = probe_headers(&[(CONTENT_RANGE, "bytes 0-0/100"), (CONTENT_LENGTH, "1")]);
-        let (len, range, _) = parse_metadata_from(StatusCode::PARTIAL_CONTENT, &h);
-        assert_eq!(len, Some(100));
-        assert!(range);
+        let m = metadata(StatusCode::PARTIAL_CONTENT, &h);
+        assert_eq!(m.content_length, Some(100));
+        assert!(m.supports_range);
     }
 
     /// A server that ignored the range sends the whole body with `200`.
     #[test]
     fn probe_200_takes_the_content_length() {
         let h = probe_headers(&[(CONTENT_LENGTH, "100")]);
-        let (len, range, _) = parse_metadata_from(StatusCode::OK, &h);
-        assert_eq!(len, Some(100));
-        assert!(!range);
+        let m = metadata(StatusCode::OK, &h);
+        assert_eq!(m.content_length, Some(100));
+        assert!(!m.supports_range);
 
         let h = probe_headers(&[(CONTENT_LENGTH, "100"), (ACCEPT_RANGES, "bytes")]);
-        let (_, range, _) = parse_metadata_from(StatusCode::OK, &h);
-        assert!(range);
+        let m = metadata(StatusCode::OK, &h);
+        assert!(m.supports_range);
     }
 }

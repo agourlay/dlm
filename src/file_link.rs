@@ -109,149 +109,141 @@ fn truncate_keeping_extension(name: &str) -> String {
     }
 }
 
+/// The name derived from a URL, sanitized, and how far it can be trusted.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileName {
+    /// The URL names the file itself (`/files/a.zip`).
+    Known(String),
+    /// The URL does not carry a file name (no extension, a script page like
+    /// `get.php`, or no path at all). The server is asked for the real one,
+    /// and this is only used when it has none to give.
+    Placeholder(String),
+}
+
 #[derive(Debug)]
 pub struct FileLink {
     pub url: String,
-    pub filename_without_extension: String,
-    pub extension: Option<String>,
+    pub name: FileName,
 }
 
 impl FileLink {
     pub fn new(url: &str) -> Result<Self, DlmError> {
         let trimmed = url.trim();
-        if trimmed.is_empty() {
-            return Err(DlmError::other(
-                "FileLink cannot be built from an empty URL".to_string(),
-            ));
-        }
-
-        let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
-            DlmError::other(format!("FileLink could not parse URL '{trimmed}': {e}"))
+        let parsed = reqwest::Url::parse(trimmed).map_err(|e| DlmError::InvalidUrl {
+            url: trimmed.to_string(),
+            reason: e.to_string(),
         })?;
+        let name = FileName::from_url(&parsed).ok_or_else(|| DlmError::NoFileName {
+            url: trimmed.to_string(),
+        })?;
+        Ok(Self {
+            url: trimmed.to_string(),
+            name,
+        })
+    }
+}
 
+impl FileName {
+    /// `None` when the URL has neither a path nor a query to name a file
+    /// after, or when nothing usable is left of them once sanitized.
+    pub fn from_url(url: &reqwest::Url) -> Option<Self> {
         // `path_segments` keeps segments percent-encoded; we decode after the
         // split so a literal '%2F' inside a segment is not mistaken for a
         // path separator. Query and fragment are already separated by the
         // parser, so we don't need to strip them ourselves.
-        let path_part = parsed
+        let path_part = url
             .path_segments()
             .and_then(|mut s| s.next_back())
             .filter(|s| !s.is_empty())
-            .map(|s| percent_decode_str(s).decode_utf8_lossy().into_owned());
-        let query = parsed.query().filter(|q| !q.is_empty());
+            .map(|s| percent_decode_str(s).decode_utf8_lossy());
+        let query = url
+            .query()
+            .filter(|q| !q.is_empty())
+            .map(|q| percent_decode_str(q).decode_utf8_lossy());
+
         // When the path yields a name with a file extension we drop the
-        // query — it's noise that doesn't help disambiguate. Otherwise (no
-        // extension, a script page like `get.php`, or no segment at all) the
-        // name is only a placeholder: it carries no extension, so the real one
-        // is asked from the server (Content-Disposition, redirect target), and
-        // it keeps the query so URLs that differ only in their parameters
+        // query — it's noise that doesn't help disambiguate. Otherwise the
+        // name keeps the query, so URLs that differ only in their parameters
         // don't collide on the same placeholder filename.
-        let (raw_name, known_extension) = match (path_part, query) {
-            (Some(p), _) if has_file_extension(&p) => (p, true),
-            (Some(p), Some(q)) => {
-                let q_decoded = percent_decode_str(q).decode_utf8_lossy();
-                (format!("{p}?{q_decoded}"), false)
+        match (path_part, query) {
+            (Some(p), _) if has_file_extension(&p) => {
+                let name = non_empty(cleanup_filename(&p))?;
+                // sanitizing may have cost the name its extension (`a. `)
+                Some(if has_file_extension(&name) {
+                    Self::Known(name)
+                } else {
+                    Self::Placeholder(name)
+                })
             }
-            (Some(p), None) => (p, false),
-            (None, Some(q)) => (
-                percent_decode_str(q).decode_utf8_lossy().into_owned(),
-                false,
-            ),
-            (None, None) => {
-                return Err(DlmError::other(format!(
-                    "FileLink could not derive a filename from '{trimmed}', it has neither a path nor a query"
-                )));
-            }
-        };
-        let safe_name = cleanup_filename(&raw_name);
-        if safe_name.is_empty() {
-            let message = format!("FileLink could not derive a usable filename from '{trimmed}'");
-            return Err(DlmError::other(message));
-        }
-
-        // a placeholder name may hold dots (`get.php`, `?v=1.2`) that are no
-        // extension, so it is not split
-        let (extension, filename_without_extension) = if known_extension {
-            Self::extract_extension_from_filename(&safe_name)
-        } else {
-            (None, safe_name)
-        };
-
-        Ok(Self {
-            url: url.to_string(),
-            filename_without_extension,
-            extension,
-        })
-    }
-
-    pub fn filename(&self) -> String {
-        let joined = match &self.extension {
-            Some(ext) => format!("{}.{ext}", self.filename_without_extension),
-            None => self.filename_without_extension.clone(),
-        };
-        // Re-run cleanup on the joined name so the combined byte length still
-        // fits the byte limit when the extension pushes over.
-        cleanup_filename(&joined)
-    }
-
-    /// Splits a filename on its rightmost `.`. Assumes the input is already
-    /// sanitized via `cleanup_filename`.
-    pub fn extract_extension_from_filename(filename: &str) -> (Option<String>, String) {
-        if let Some((before, after)) = filename.rsplit_once('.') {
-            (Some(after.to_string()), before.to_string())
-        } else {
-            (None, filename.to_string())
+            (Some(p), Some(q)) => Self::placeholder(&format!("{p}?{q}")),
+            (Some(name), None) | (None, Some(name)) => Self::placeholder(&name),
+            (None, None) => None,
         }
     }
+
+    fn placeholder(raw_name: &str) -> Option<Self> {
+        non_empty(cleanup_filename(raw_name)).map(Self::Placeholder)
+    }
+}
+
+fn non_empty(name: String) -> Option<String> {
+    (!name.is_empty()).then_some(name)
 }
 
 #[cfg(test)]
 mod file_link_tests {
     use crate::file_link::*;
 
+    fn name_of(url: &str) -> FileName {
+        let link = FileLink::new(url).unwrap();
+        assert_eq!(link.url, url);
+        link.name
+    }
+
+    fn known(name: &str) -> FileName {
+        FileName::Known(name.to_string())
+    }
+
+    fn placeholder(name: &str) -> FileName {
+        FileName::Placeholder(name.to_string())
+    }
+
     #[test]
     fn no_empty_string() {
-        match FileLink::new("") {
-            Err(DlmError::Other { message }) => assert_eq!(
-                message,
-                "FileLink cannot be built from an empty URL".to_string()
-            ),
-            other => panic!("expected error, got {other:?}"),
-        }
+        assert!(matches!(
+            FileLink::new(""),
+            Err(DlmError::InvalidUrl { url, .. }) if url.is_empty()
+        ));
+    }
+
+    #[test]
+    fn surrounding_whitespace_is_dropped() {
+        let fl = FileLink::new("  https://example.com/a.txt ").unwrap();
+        assert_eq!(fl.url, "https://example.com/a.txt");
     }
 
     #[test]
     fn happy_case() {
-        let url = "https://www.google.com/area51.txt";
-        match FileLink::new(url) {
-            Ok(fl) => {
-                assert_eq!(fl.url, url);
-                assert_eq!(fl.filename_without_extension, "area51".to_string());
-                assert_eq!(fl.extension, Some("txt".to_string()));
-            }
-            other => panic!("unexpected error, got {other:?}"),
-        }
+        assert_eq!(
+            name_of("https://www.google.com/area51.txt"),
+            known("area51.txt")
+        );
     }
 
     #[test]
     fn trailing_slash() {
-        let url = "https://www.google.com/area51/";
-        match FileLink::new(url) {
-            Err(DlmError::Other { message }) => assert_eq!(
-                message,
-                "FileLink could not derive a filename from 'https://www.google.com/area51/', it has neither a path nor a query".to_string()
-            ),
-            other => panic!("expected error, got {other:?}"),
-        }
+        assert!(matches!(
+            FileLink::new("https://www.google.com/area51/"),
+            Err(DlmError::NoFileName { url }) if url == "https://www.google.com/area51/"
+        ));
     }
 
     #[test]
     fn no_extension() {
-        let url = "https://www.google.com/area51";
-        let fl = FileLink::new(url).unwrap();
-        assert_eq!(fl.extension, None);
-        assert_eq!(fl.filename_without_extension, "area51");
-        assert_eq!(fl.url, url);
+        assert_eq!(
+            name_of("https://www.google.com/area51"),
+            placeholder("area51")
+        );
     }
 
     #[test]
@@ -259,14 +251,10 @@ mod file_link_tests {
         // No extension on the path → the query is preserved (sanitized) so
         // URLs that share a path stem but differ in their parameters don't
         // collide on the same placeholder filename.
-        let url = "https://oeis.org/search?q=id:A000001&fmt=json";
-        let fl = FileLink::new(url).unwrap();
-        assert_eq!(fl.extension, None);
         assert_eq!(
-            fl.filename_without_extension,
-            "search_q=id_A000001&fmt=json"
+            name_of("https://oeis.org/search?q=id:A000001&fmt=json"),
+            placeholder("search_q=id_A000001&fmt=json")
         );
-        assert_eq!(fl.url, url);
     }
 
     #[test]
@@ -276,11 +264,9 @@ mod file_link_tests {
         // the downloader's "skip if final exists" check silently turns the
         // second download into a no-op against the first URL's content when
         // neither URL serves a Content-Disposition header or redirect.
-        let fl1 = FileLink::new("https://api.example.com/get?id=1").unwrap();
-        let fl2 = FileLink::new("https://api.example.com/get?id=2").unwrap();
         assert_ne!(
-            fl1.filename(),
-            fl2.filename(),
+            name_of("https://api.example.com/get?id=1"),
+            name_of("https://api.example.com/get?id=2"),
             "URLs differing only in query params must not collide on the placeholder filename"
         );
     }
@@ -289,126 +275,106 @@ mod file_link_tests {
     /// URLs differing only in their query must not collide, and the name is
     /// a placeholder the server's Content-Disposition can replace.
     #[test]
-    fn script_page_urls_keep_their_query_and_no_extension() {
-        let fl1 = FileLink::new("https://example.com/get.php?id=1").unwrap();
-        let fl2 = FileLink::new("https://example.com/get.php?id=2").unwrap();
-        assert_eq!(fl1.extension, None);
-        assert_eq!(fl1.filename(), "get.php_id=1");
-        assert_ne!(fl1.filename(), fl2.filename());
-
-        let fl = FileLink::new("https://example.com/download.ASPX").unwrap();
-        assert_eq!(fl.extension, None);
-        assert_eq!(fl.filename(), "download.ASPX");
+    fn script_page_urls_are_placeholders_keeping_their_query() {
+        assert_eq!(
+            name_of("https://example.com/get.php?id=1"),
+            placeholder("get.php_id=1")
+        );
+        assert_eq!(
+            name_of("https://example.com/get.php?id=2"),
+            placeholder("get.php_id=2")
+        );
+        assert_eq!(
+            name_of("https://example.com/download.ASPX"),
+            placeholder("download.ASPX")
+        );
     }
 
     /// Dots in the query of a placeholder name are not an extension.
     #[test]
     fn dots_in_a_placeholder_query_are_not_an_extension() {
-        let fl = FileLink::new("https://example.com/latest?version=1.2").unwrap();
-        assert_eq!(fl.extension, None);
-        assert_eq!(fl.filename(), "latest_version=1.2");
+        assert_eq!(
+            name_of("https://example.com/latest?version=1.2"),
+            placeholder("latest_version=1.2")
+        );
     }
 
+    /// `a. ` has an extension only until its trailing space and dot go.
     #[test]
-    fn filename_with_extension() {
-        let fl = FileLink::new("https://example.com/area51.txt").unwrap();
-        assert_eq!(fl.filename(), "area51.txt");
-    }
-
-    #[test]
-    fn filename_without_extension() {
-        let fl = FileLink::new("https://example.com/area51").unwrap();
-        assert_eq!(fl.filename(), "area51");
-    }
-
-    #[test]
-    fn extract_extension_ok() {
-        let (ext, filename) = FileLink::extract_extension_from_filename("area51.txt");
-        assert_eq!(filename, "area51");
-        assert_eq!(ext, Some("txt".to_string()));
+    fn extension_lost_to_the_cleanup_leaves_a_placeholder() {
+        assert_eq!(name_of("https://example.com/a.%20"), placeholder("a"));
     }
 
     #[test]
     fn extract_extension_with_query_param() {
-        let url = "https://releases.ubuntu.com/21.10/ubuntu-21.10-desktop-amd64.iso?id=123";
-        let fl = FileLink::new(url).unwrap();
-        assert_eq!(fl.extension, Some("iso".to_string()));
-        assert_eq!(fl.filename_without_extension, "ubuntu-21.10-desktop-amd64");
-        assert_eq!(fl.url, url);
+        assert_eq!(
+            name_of("https://releases.ubuntu.com/21.10/ubuntu-21.10-desktop-amd64.iso?id=123"),
+            known("ubuntu-21.10-desktop-amd64.iso")
+        );
     }
 
     #[test]
     fn extract_extension_with_query_param_bis() {
-        let url = "https://atom-installer.github.com/v1.58.0/atom-amd64.deb?s=1627025597&ext=.deb";
-        let fl = FileLink::new(url).unwrap();
-        assert_eq!(fl.extension, Some("deb".to_string()));
-        assert_eq!(fl.url, url);
-        assert_eq!(fl.filename_without_extension, "atom-amd64");
+        assert_eq!(
+            name_of(
+                "https://atom-installer.github.com/v1.58.0/atom-amd64.deb?s=1627025597&ext=.deb"
+            ),
+            known("atom-amd64.deb")
+        );
     }
 
     #[test]
     fn extract_extension_with_parts() {
-        let url = "https://www.google.com/area51/alien-archive.tar.00";
-        let fl = FileLink::new(url).unwrap();
-        assert_eq!(fl.extension, Some("00".to_string()));
-        // Only the last dot splits the extension, but `filename()` joins the
-        // two back, so each part keeps its own name and `.part` file.
-        assert_eq!(fl.filename_without_extension, "alien-archive.tar");
-        assert_eq!(fl.filename(), "alien-archive.tar.00");
-        assert_eq!(fl.url, url);
+        // each part keeps its own name, and so its own `.part` file
+        assert_eq!(
+            name_of("https://www.google.com/area51/alien-archive.tar.00"),
+            known("alien-archive.tar.00")
+        );
     }
 
     #[test]
     fn percent_encoded_space_in_filename() {
-        let url = "https://example.com/path/My%20Report.pdf";
-        let fl = FileLink::new(url).unwrap();
-        assert_eq!(fl.extension, Some("pdf".to_string()));
-        assert_eq!(fl.filename_without_extension, "My Report");
+        assert_eq!(
+            name_of("https://example.com/path/My%20Report.pdf"),
+            known("My Report.pdf")
+        );
     }
 
     #[test]
     fn encoded_slash_in_segment_is_not_a_separator() {
-        // %2F is a literal '/' inside a single path segment — must not split on it.
-        let url = "https://example.com/files/My%2FReport.pdf";
-        let fl = FileLink::new(url).unwrap();
-        assert_eq!(fl.extension, Some("pdf".to_string()));
-        // '/' is sanitized to '_' so the name remains usable on disk.
-        assert_eq!(fl.filename_without_extension, "My_Report");
+        // %2F is a literal '/' inside a single path segment — must not split on
+        // it. It is sanitized to '_' so the name remains usable on disk.
+        assert_eq!(
+            name_of("https://example.com/files/My%2FReport.pdf"),
+            known("My_Report.pdf")
+        );
     }
 
     #[test]
     fn empty_path_falls_back_to_query() {
         // No usable path segment — the query is used as a placeholder name.
         // The real filename comes from Content-Disposition or the redirect.
-        let url = "https://download.mozilla.org/?product=firefox-latest-ssl&os=osx&lang=en-US";
-        let fl = FileLink::new(url).unwrap();
-        assert_eq!(fl.url, url);
-        assert_eq!(fl.extension, None);
         assert_eq!(
-            fl.filename_without_extension,
-            "product=firefox-latest-ssl&os=osx&lang=en-US"
+            name_of("https://download.mozilla.org/?product=firefox-latest-ssl&os=osx&lang=en-US"),
+            placeholder("product=firefox-latest-ssl&os=osx&lang=en-US")
         );
     }
 
     #[test]
     fn empty_path_no_query_errors() {
         // No path and no query — there is nothing to derive a name from.
-        let url = "https://example.com/";
-        match FileLink::new(url) {
-            Err(DlmError::Other { message }) => assert!(
-                message.contains("neither a path nor a query"),
-                "unexpected message: {message}"
-            ),
-            other => panic!("expected error, got {other:?}"),
-        }
+        assert!(matches!(
+            FileLink::new("https://example.com/"),
+            Err(DlmError::NoFileName { .. })
+        ));
     }
 
     #[test]
     fn fragment_in_url_is_stripped() {
-        let url = "https://example.com/file.bin#section";
-        let fl = FileLink::new(url).unwrap();
-        assert_eq!(fl.extension, Some("bin".to_string()));
-        assert_eq!(fl.filename_without_extension, "file");
+        assert_eq!(
+            name_of("https://example.com/file.bin#section"),
+            known("file.bin")
+        );
     }
 
     #[test]
@@ -476,8 +442,7 @@ mod file_link_tests {
 
     #[test]
     fn reserved_name_with_extension_from_url_is_escaped() {
-        let fl = FileLink::new("https://example.com/CON.txt").unwrap();
-        assert_eq!(fl.filename(), "CON_.txt");
+        assert_eq!(name_of("https://example.com/CON.txt"), known("CON_.txt"));
     }
 
     #[test]
@@ -510,7 +475,9 @@ mod file_link_tests {
     #[test]
     fn long_url_name_and_its_part_file_fit_the_filesystem_limit() {
         let url = format!("https://example.com/{}.bin", "a".repeat(300));
-        let name = FileLink::new(&url).unwrap().filename();
+        let FileName::Known(name) = name_of(&url) else {
+            panic!("the URL carries a file name");
+        };
         assert!(name.ends_with(".bin"), "{name}");
         assert!(name.len() + PART_SUFFIX.len() <= 255, "{}", name.len());
     }
@@ -530,28 +497,17 @@ mod file_link_tests {
         // Last segment "..." is not a special path component so the URL
         // parser keeps it as-is, but cleanup trims trailing dots and the
         // result is empty.
-        let url = "https://example.com/files/...";
-        match FileLink::new(url) {
-            Err(DlmError::Other { message }) => {
-                assert!(
-                    message.contains("could not derive a usable filename"),
-                    "unexpected message: {message}"
-                );
-            }
-            other => panic!("expected Other error, got {other:?}"),
-        }
+        assert!(matches!(
+            FileLink::new("https://example.com/files/..."),
+            Err(DlmError::NoFileName { .. })
+        ));
     }
 
     #[test]
     fn new_errors_on_unparseable_url() {
-        match FileLink::new("not-a-url") {
-            Err(DlmError::Other { message }) => {
-                assert!(
-                    message.contains("could not parse URL"),
-                    "unexpected message: {message}"
-                );
-            }
-            other => panic!("expected Other error, got {other:?}"),
-        }
+        assert!(matches!(
+            FileLink::new("not-a-url"),
+            Err(DlmError::InvalidUrl { url, .. }) if url == "not-a-url"
+        ));
     }
 }
