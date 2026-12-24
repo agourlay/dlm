@@ -105,6 +105,7 @@ impl TestServer {
             .route("/auth/{name}", get(basic_auth_required))
             .route("/echo-headers", get(echo_headers))
             .route("/flaky", get(flaky))
+            .route("/rate-limited", get(rate_limited))
             .route("/never-found", get(always_404))
             .route("/short/{name}", any(short_body_with_inflated_cl))
             .route("/disposition-star", get(content_disposition_star))
@@ -136,7 +137,7 @@ impl TestServer {
             .expect("no request recorded on /echo-headers")
     }
 
-    /// Make `/flaky` return 503 the next `n` times, then succeed.
+    /// Make `/flaky` return 503, or `/rate-limited` 429, the next `n` times, then succeed.
     pub fn set_flaky_fails(&self, n: u32) {
         self.state.flaky_remaining.store(n, Ordering::SeqCst);
     }
@@ -332,16 +333,29 @@ async fn echo_headers(State(state): State<ServerState>, headers: HeaderMap) -> R
 /// Returns 503 while `flaky_remaining > 0`, decrementing atomically each call;
 /// succeeds afterwards. `fetch_update` keeps the decrement race-free under
 /// concurrent requests.
-async fn flaky(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+async fn flaky(state: State<ServerState>, headers: HeaderMap) -> Response {
+    fail_then_serve(state, &headers, StatusCode::SERVICE_UNAVAILABLE)
+}
+
+/// Same as `/flaky`, with `429 Too Many Requests`.
+async fn rate_limited(state: State<ServerState>, headers: HeaderMap) -> Response {
+    fail_then_serve(state, &headers, StatusCode::TOO_MANY_REQUESTS)
+}
+
+fn fail_then_serve(
+    State(state): State<ServerState>,
+    headers: &HeaderMap,
+    failure: StatusCode,
+) -> Response {
     let consumed = state
         .flaky_remaining
         .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
             if n > 0 { Some(n - 1) } else { None }
         });
     if consumed.is_ok() {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return failure.into_response();
     }
-    serve_with_range(FILE_BODY, &headers, true)
+    serve_with_range(FILE_BODY, headers, true)
 }
 
 async fn always_404() -> Response {
@@ -697,6 +711,24 @@ pub async fn start_dropping_server(drops: usize) -> String {
     origin
 }
 
+/// An HTTP proxy that forwards nothing and answers every request itself with
+/// `FILE_BODY`. Returns its origin and the request lines it received.
+pub async fn start_proxy() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let request_lines = Arc::new(Mutex::new(Vec::new()));
+    let seen = request_lines.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let request = answer_file_body(&mut tcp).await;
+            let line = request.lines().next().unwrap_or_default().to_string();
+            seen.lock().unwrap().push(line);
+        }
+    });
+    (origin, request_lines)
+}
+
 async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> String {
     let mut request = Vec::new();
     let mut buffer = [0; 1024];
@@ -709,7 +741,8 @@ async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> String {
     String::from_utf8_lossy(&request).into_owned()
 }
 
-async fn answer_file_body(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
+/// Returns the request that was answered.
+async fn answer_file_body(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> String {
     let request = read_request(stream).await;
     let head = format!(
         "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -721,4 +754,5 @@ async fn answer_file_body(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
         let _ = stream.write_all(FILE_BODY).await;
     }
     let _ = stream.shutdown().await;
+    request
 }

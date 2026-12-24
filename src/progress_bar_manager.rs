@@ -74,31 +74,17 @@ fn known_speed(per_sec: f64) -> Option<u64> {
     }
 }
 
-pub struct ProgressBarManager {
-    mp: MultiProgress,
-    /// Width of the filename column, sized once against the terminal.
+/// How the bars are laid out, chosen against the width of the terminal
+/// instead of assuming one at least 140 columns wide.
+struct Layout {
+    /// Width of the filename column.
     msg_width: usize,
-    /// Counts the links processed so far. Absent for a single download, where
-    /// it could only ever read `0/1` then `1/1` - the file's own bar already
-    /// says everything there is to say.
-    main_pb: Option<ProgressBar>,
-    file_pb_count: u64,
-    tx: Sender<ProgressBar>,
-    rx: Receiver<ProgressBar>,
+    main_template: String,
+    dl_template: String,
 }
 
-impl ProgressBarManager {
-    pub async fn init(max_concurrent_downloads: u32, main_pb_len: u64) -> Self {
-        let mp = MultiProgress::new();
-        // Refresh terminal 5 times per seconds
-        let draw_target = ProgressDrawTarget::stdout_with_hz(5);
-        mp.set_draw_target(draw_target);
-
-        // The layout is chosen against the terminal instead of assuming one at
-        // least 140 columns wide. A bar keeps its familiar fixed width while
-        // the line has room to spare; once it does not, `{wide_bar}` takes
-        // over and shrinks into what is left rather than wrapping.
-        let term_width = terminal_width();
+impl Layout {
+    fn for_width(term_width: usize) -> Self {
         let msg_width = (term_width / 4).clamp(MIN_MSG_WIDTH, MAX_MSG_WIDTH);
 
         // A fixed width is used whenever the terminal has room for it, so a
@@ -110,23 +96,6 @@ impl ProgressBarManager {
         } else {
             "{wide_bar}".to_string()
         };
-
-        // main progress bar, only worth drawing for more than one link
-        let main_pb = (main_pb_len > 1).then(|| {
-            let main_style = ProgressStyle::default_bar()
-                .template(&format!("{main_bar} {{pos}}/{{len}}"))
-                .expect("templating should not fail");
-            let main_pb = mp.add(ProgressBar::new(0));
-            main_pb.set_style(main_style);
-            main_pb.set_length(main_pb_len);
-            main_pb
-        });
-
-        // `file_pb_count` progress bars are shared between the threads at anytime
-        let file_pb_count = min(u64::from(max_concurrent_downloads), main_pb_len);
-
-        let (tx, rx): (Sender<ProgressBar>, Receiver<ProgressBar>) =
-            async_channel::bounded(file_pb_count as usize);
 
         // The bar only takes its fixed width once the line is sure to hold it
         // even when every column renders at its longest - otherwise a file
@@ -150,6 +119,70 @@ impl ProgressBarManager {
                 "{{msg}} [{dl_bar}] {{bytes}}/{{total_bytes}} ({{bytes_per_sec}}) (eta:{{eta}})"
             )
         };
+
+        Self {
+            msg_width,
+            main_template: format!("{main_bar} {{pos}}/{{len}}"),
+            dl_template,
+        }
+    }
+}
+
+pub struct ProgressBarManager {
+    mp: MultiProgress,
+    /// Width of the filename column, sized once against the terminal.
+    msg_width: usize,
+    /// Counts the links processed so far. Absent for a single download, where
+    /// it could only ever read `0/1` then `1/1` - the file's own bar already
+    /// says everything there is to say.
+    main_pb: Option<ProgressBar>,
+    file_pb_count: u64,
+    tx: Sender<ProgressBar>,
+    rx: Receiver<ProgressBar>,
+}
+
+impl ProgressBarManager {
+    pub async fn init(max_concurrent_downloads: u32, main_pb_len: u64) -> Self {
+        // Refresh terminal 5 times per seconds
+        let draw_target = ProgressDrawTarget::stdout_with_hz(5);
+        Self::new(
+            draw_target,
+            terminal_width(),
+            max_concurrent_downloads,
+            main_pb_len,
+        )
+        .await
+    }
+
+    async fn new(
+        draw_target: ProgressDrawTarget,
+        term_width: usize,
+        max_concurrent_downloads: u32,
+        main_pb_len: u64,
+    ) -> Self {
+        let mp = MultiProgress::with_draw_target(draw_target);
+        let Layout {
+            msg_width,
+            main_template,
+            dl_template,
+        } = Layout::for_width(term_width);
+
+        // main progress bar, only worth drawing for more than one link
+        let main_pb = (main_pb_len > 1).then(|| {
+            let main_style = ProgressStyle::default_bar()
+                .template(&main_template)
+                .expect("templating should not fail");
+            let main_pb = mp.add(ProgressBar::new(0));
+            main_pb.set_style(main_style);
+            main_pb.set_length(main_pb_len);
+            main_pb
+        });
+
+        // `file_pb_count` progress bars are shared between the threads at anytime
+        let file_pb_count = min(u64::from(max_concurrent_downloads), main_pb_len);
+
+        let (tx, rx): (Sender<ProgressBar>, Receiver<ProgressBar>) =
+            async_channel::bounded(file_pb_count as usize);
 
         let dl_style = ProgressStyle::default_bar()
             .template(&dl_template)
@@ -332,7 +365,7 @@ mod global_bar_tests {
 
 #[cfg(test)]
 mod message_width_tests {
-    use super::{MAX_MSG_WIDTH, MIN_MSG_WIDTH, pad_message};
+    use super::{Layout, MAX_MSG_WIDTH, MIN_MSG_WIDTH, pad_message};
 
     #[test]
     fn short_names_are_padded_to_the_column_width() {
@@ -361,10 +394,15 @@ mod message_width_tests {
     /// tiny terminal from losing the name and a huge one from wasting a third
     /// of the line on it.
     #[test]
-    fn width_bounds_are_sane() {
-        for term in [20_usize, 80, 120, 200, 1000] {
-            let w = (term / 4).clamp(MIN_MSG_WIDTH, MAX_MSG_WIDTH);
-            assert!((MIN_MSG_WIDTH..=MAX_MSG_WIDTH).contains(&w), "term {term}");
+    fn name_column_follows_the_terminal_within_bounds() {
+        for (term, expected) in [
+            (20, MIN_MSG_WIDTH),
+            (80, 20),
+            (120, 30),
+            (200, MAX_MSG_WIDTH),
+            (1000, MAX_MSG_WIDTH),
+        ] {
+            assert_eq!(Layout::for_width(term).msg_width, expected, "term {term}");
         }
     }
 }
@@ -400,25 +438,9 @@ mod speed_display_tests {
 mod recycling_tests {
     use super::*;
 
-    /// Build a manager holding `count` real (but non-drawing) file progress
-    /// bars, mirroring `init` without touching the terminal.
-    async fn manager_with_bars(count: usize) -> ProgressBarManager {
-        let mp = MultiProgress::with_draw_target(ProgressDrawTarget::hidden());
-        let main_pb = mp.add(ProgressBar::hidden());
-        let (tx, rx) = async_channel::bounded(count.max(1));
-        for _ in 0..count {
-            let pb = mp.add(ProgressBar::hidden());
-            pb.set_message(pad_message(PENDING, MAX_MSG_WIDTH));
-            tx.send(pb).await.unwrap();
-        }
-        ProgressBarManager {
-            mp,
-            msg_width: MAX_MSG_WIDTH,
-            main_pb: Some(main_pb),
-            file_pb_count: count as u64,
-            tx,
-            rx,
-        }
+    /// Build a manager holding `count` file progress bars that draw nowhere.
+    async fn manager_with_bars(count: u32) -> ProgressBarManager {
+        ProgressBarManager::new(ProgressDrawTarget::hidden(), 80, count, 100).await
     }
 
     /// A bar that already served a (resumed) download must come back from the
@@ -475,5 +497,113 @@ mod recycling_tests {
             assert_eq!(pb_check.per_sec(), 0.0);
             mgr.release_progress_bar(pb_check).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod rendering_tests {
+    use super::*;
+    use indicatif::InMemoryTerm;
+
+    /// A manager for 2 concurrent downloads drawing on an in-memory terminal.
+    async fn manager_on_term(width: u16, links: u64) -> (ProgressBarManager, InMemoryTerm) {
+        let term = InMemoryTerm::new(20, width);
+        let target = ProgressDrawTarget::term_like(Box::new(term.clone()));
+        let manager = ProgressBarManager::new(target, usize::from(width), 2, links).await;
+        (manager, term)
+    }
+
+    /// What is on screen, after logging `last_log`: logging always redraws,
+    /// where a bar update may be skipped by the refresh rate.
+    fn screen(manager: &ProgressBarManager, term: &InMemoryTerm, last_log: &str) -> Vec<String> {
+        manager.log_above_progress_bars(last_log);
+        term.contents().lines().map(str::to_string).collect()
+    }
+
+    /// Every bar must stay on its own row with all its columns at their
+    /// longest: a wrapped line breaks the redraw of everything below it.
+    #[tokio::test]
+    async fn bars_do_not_wrap_from_80_columns_up() {
+        for width in [80, 100, 119, 120, 144, 145, 148, 149, 200] {
+            let (manager, term) = manager_on_term(width, 5).await;
+            // kept until the end of the turn: a dropped bar is cleared
+            let mut bars = Vec::new();
+            for _ in 0..2 {
+                let pb = manager.claim_progress_bar().await;
+                pb.set_message(manager.message_progress_bar(&"long-name".repeat(10)));
+                pb.set_length(1023 << 30);
+                pb.set_position(1000 << 30);
+                bars.push(pb);
+            }
+
+            let lines = screen(&manager, &term, "log");
+
+            assert_eq!(lines.len(), 4, "width {width}: {lines:#?}");
+            assert!(lines[0].ends_with("] log"), "width {width}: {lines:#?}");
+            assert!(lines[1].ends_with(" 0/5"), "width {width}: {lines:#?}");
+            for line in &lines[2..] {
+                assert!(
+                    line.starts_with("long-name")
+                        && line.contains("1000.00 GiB/1023.00 GiB")
+                        && line.contains("(eta:")
+                        && line.ends_with(')'),
+                    "width {width}: {lines:#?}"
+                );
+            }
+        }
+    }
+
+    /// Before the first byte no speed is known: neither `0 B/s` nor an ETA of
+    /// zero may show.
+    #[tokio::test]
+    async fn speed_and_eta_are_unknown_before_the_first_byte() {
+        let (manager, term) = manager_on_term(100, 1).await;
+        let pb = manager.claim_progress_bar().await;
+        pb.set_message(manager.message_progress_bar("a.bin"));
+        pb.set_length(2048);
+
+        let lines = screen(&manager, &term, "log");
+
+        assert!(
+            lines[1].starts_with("a.bin ") && lines[1].ends_with("] 0 B/2.00 KiB (--) (eta:--)"),
+            "{lines:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_released_bar_is_drawn_as_pending() {
+        let (manager, term) = manager_on_term(100, 1).await;
+        let pb = manager.claim_progress_bar().await;
+        pb.set_message(manager.message_progress_bar("a.bin"));
+        pb.set_length(2048);
+        pb.set_position(2048);
+        assert!(screen(&manager, &term, "first")[1].starts_with("a.bin "));
+
+        manager.release_progress_bar(pb).await;
+
+        let lines = screen(&manager, &term, "second");
+        assert_eq!(lines.len(), 3, "{lines:#?}");
+        assert!(lines[2].starts_with("pending "), "{lines:#?}");
+        assert!(!lines[2].contains("2.00 KiB"), "{lines:#?}");
+    }
+
+    /// Once finished, the logs, the global bar and the report are left on
+    /// screen, in that order, and the file bars are gone.
+    #[tokio::test]
+    async fn the_report_ends_a_finished_screen() {
+        let (manager, term) = manager_on_term(100, 5).await;
+        manager.log_above_progress_bars("log");
+        for _ in 0..5 {
+            manager.increment_global_progress();
+        }
+        manager.finish_all().await.unwrap();
+        manager.print_report(&["the report".to_string()]);
+
+        let screen = term.contents();
+
+        assert!(screen.contains("] log"), "{screen}");
+        assert!(screen.contains(" 5/5"), "{screen}");
+        assert!(screen.contains("the report"), "{screen}");
+        assert!(!screen.contains("pending"), "{screen}");
     }
 }

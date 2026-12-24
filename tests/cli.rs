@@ -11,7 +11,9 @@
 
 mod common;
 
-use common::{FILE_BODY, OTHER_BODY, TestServer, start_dropping_server, start_self_signed_server};
+use common::{
+    FILE_BODY, OTHER_BODY, TestServer, start_dropping_server, start_proxy, start_self_signed_server,
+};
 use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -1484,4 +1486,96 @@ async fn unusable_input_file_is_named() {
         tmp.path().display()
     );
     assert!(r.stderr.contains(&expected), "{r}");
+}
+
+#[tokio::test]
+async fn rate_limited_download_is_retried() {
+    let server = TestServer::start().await;
+    // one attempt: the HEAD, and the GET it falls back to
+    server.set_flaky_fails(2);
+    let url = server.url("/rate-limited");
+
+    let (r, dir) = no_hang(run_dlm(&[&url, "--retry", "1"])).await;
+
+    assert_eq!(r.code, 0, "{r}");
+    assert!(
+        r.stdout
+            .contains("after error response status not success - 429"),
+        "{r}"
+    );
+    assert_eq!(read(&dir.path().join("rate-limited")), FILE_BODY);
+}
+
+/// The host does not exist, so only the proxy can have answered.
+#[tokio::test]
+async fn downloads_go_through_the_proxy() {
+    let (proxy, request_lines) = start_proxy().await;
+    let url = "http://example.invalid/a.bin";
+
+    let (r, dir) = no_hang(run_dlm(&[url, "--proxy", &proxy, "--retry", "0"])).await;
+
+    assert_eq!(r.code, 0, "{r}");
+    assert_eq!(read(&dir.path().join("a.bin")), FILE_BODY);
+    assert_eq!(
+        *request_lines.lock().unwrap(),
+        [
+            format!("HEAD {url} HTTP/1.1"),
+            format!("GET {url} HTTP/1.1")
+        ]
+    );
+}
+
+/// The first `ctrl-c` stops gracefully, which takes as long as whatever dlm is
+/// stuck on. Here that is a full stdout pipe nobody reads; the second one must
+/// get out of it.
+#[cfg(unix)]
+#[tokio::test]
+async fn second_interrupt_forces_the_exit() {
+    use tokio::io::AsyncReadExt;
+
+    let tmp = TempDir::new().unwrap();
+    let input = tmp.path().join("links.txt");
+    // Each invalid link logs its own line of over 500 bytes: 1 MB in total,
+    // far more than a pipe holds.
+    std::fs::write(&input, format!("{}\n", "x".repeat(500)).repeat(2000)).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dlm"))
+        .args(["-i", input.to_str().unwrap()])
+        .arg("-o")
+        .arg(tmp.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("failed to spawn dlm");
+    let pid = child.id().expect("dlm should be running").to_string();
+    let interrupt = async || {
+        let sent = Command::new("kill").args(["-INT", &pid]).status().await;
+        assert!(sent.unwrap().success(), "kill -INT should succeed");
+    };
+
+    // Output means the signal handler is in place. From then on the pipe
+    // fills up within milliseconds.
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_exact(&mut [0; 16]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    interrupt().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "dlm should still be stuck on its output"
+    );
+
+    interrupt().await;
+    let status = no_hang(child.wait()).await.unwrap();
+    let mut stderr = String::new();
+    let mut pipe = child.stderr.take().unwrap();
+    pipe.read_to_string(&mut stderr).await.unwrap();
+
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("Received second interrupt signal - force exiting"),
+        "{stderr}"
+    );
 }
