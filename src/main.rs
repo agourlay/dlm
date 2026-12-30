@@ -31,7 +31,7 @@ use tokio_stream::wrappers::LinesStream;
 use tokio_util::sync::CancellationToken;
 
 // type alias for the URL stream
-type LineStream = Pin<Box<dyn Stream<Item = Result<String, std::io::Error>> + Send>>;
+type LineStream<'a> = Pin<Box<dyn Stream<Item = Result<String, std::io::Error>> + Send + 'a>>;
 
 #[tokio::main]
 async fn main() {
@@ -153,7 +153,7 @@ async fn build_url_stream(
     pbm: &ProgressBarManager,
     max_concurrent_downloads: u32,
     nb_of_lines: u64,
-) -> Result<LineStream, DlmError> {
+) -> Result<LineStream<'_>, DlmError> {
     match input {
         Input::File(input_file) => {
             pbm.log_above_progress_bars(&format!(
@@ -165,7 +165,20 @@ async fn build_url_stream(
             ));
             let file = tfs::File::open(input_file).await?;
             let file_reader = tokio::io::BufReader::new(file);
-            Ok(Box::pin(LinesStream::new(file_reader.lines())))
+            // The file can grow after the initial count. Extend the bar as
+            // links are read, before concurrent downloads can finish them.
+            let mut seen = 0;
+            let lines = LinesStream::new(file_reader.lines()).inspect(move |line| {
+                // Read errors also advance the bar in process_line.
+                if line.as_ref().is_ok_and(|s| link_on_line(s).is_none()) {
+                    return;
+                }
+                seen += 1;
+                if seen > nb_of_lines {
+                    pbm.extend_global_progress();
+                }
+            });
+            Ok(Box::pin(lines))
         }
         Input::Url(url) => {
             pbm.log_above_progress_bars(&format!("Downloading single URL: {url}"));
