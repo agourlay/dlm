@@ -242,6 +242,12 @@ impl ProgressBarManager {
         Ok(())
     }
 
+    pub fn extend_global_progress(&self) {
+        if let Some(main_pb) = &self.main_pb {
+            main_pb.inc_length(1);
+        }
+    }
+
     pub fn increment_global_progress(&self) {
         if let Some(main_pb) = &self.main_pb {
             main_pb.inc(1);
@@ -585,6 +591,52 @@ mod rendering_tests {
         assert_eq!(lines.len(), 3, "{lines:#?}");
         assert!(lines[2].starts_with("pending "), "{lines:#?}");
         assert!(!lines[2].contains("2.00 KiB"), "{lines:#?}");
+    }
+
+    #[tokio::test]
+    async fn appended_links_extend_the_bar_before_they_finish() {
+        use crate::{Input, build_url_stream, count_non_empty_lines};
+        use futures_util::StreamExt;
+        use std::io::Write;
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "https://example.org/a\nhttps://example.org/b").unwrap();
+        let count = count_non_empty_lines(file.path()).await.unwrap();
+        let (manager, term) = manager_on_term(100, count).await;
+        let input = Input::File(file.path().to_owned());
+        let mut lines = build_url_stream(input, &manager, 2, count).await.unwrap();
+        lines.next().await.unwrap().unwrap();
+        manager.increment_global_progress();
+        assert!(
+            screen(&manager, &term, "first")
+                .iter()
+                .any(|s| s.ends_with(" 1/2"))
+        );
+
+        writeln!(
+            file,
+            "\n  # ignored\nhttps://example.org/c\nhttps://example.org/d"
+        )
+        .unwrap();
+        for name in ["b", "c", "d"] {
+            let line = loop {
+                let line = lines.next().await.unwrap().unwrap();
+                if crate::link_on_line(&line).is_some() {
+                    break line;
+                }
+            };
+            assert_eq!(line, format!("https://example.org/{name}"));
+        }
+        assert!(
+            screen(&manager, &term, "appended")
+                .iter()
+                .any(|s| s.ends_with(" 1/4"))
+        );
+        for _ in 0..3 {
+            manager.increment_global_progress();
+        }
+        manager.finish_all().await.unwrap();
+        assert!(term.contents().contains(" 4/4"));
     }
 
     /// Once finished, the logs, the global bar and the report are left on
